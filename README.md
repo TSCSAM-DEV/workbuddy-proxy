@@ -158,6 +158,13 @@ debian/             Debian metadata and maintainer scripts
 windows/            Windows installer and launchers
 ```
 
+## Requirements
+
+- Linux with systemd, OpenRC, runit or sysvinit, any distribution from the
+  oldest still in use to the newest; or Windows 10 or 11.
+- Node.js 18 or newer. The installers provide it when it is missing, so nothing
+  has to be arranged beforehand.
+
 ## Notes
 
 - The server listens on loopback only. Nothing is exposed to the network unless
@@ -169,7 +176,7 @@ windows/            Windows installer and launchers
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The Persian guide is in [README.fa.md](README.fa.md).
 
 Built by tscsam — [Telegram](https://t.me/tscsam) ·
 [YouTube](https://youtube.com/@tscsam) ·

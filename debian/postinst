@@ -1,0 +1,142 @@
+#!/bin/sh
+# postinst — create the service account, adopt any earlier install, install the
+# unit, make sure a Node.js exists, and start the service.
+#
+# The proxy keeps its tokens in the home directory of the account that runs it.
+# The package runs it as a dedicated system user with a home under /var/lib, so
+# the tokens never depend on a person's account and the service works before
+# anyone logs in.
+#
+# Two things are handled here that a plain file copy would miss:
+#
+#   1. An earlier build installed itself with install.sh under /opt, wrote its
+#      own unit to /etc/systemd/system, and put a helper in /usr/local/bin.
+#      systemd reads /etc before /lib, so that older unit would keep winning and
+#      the new code would never run. It is moved aside here.
+#   2. The earlier build kept the signed-in accounts in the home of the person
+#      who installed it. They are copied into the service account's home, so an
+#      upgrade does not ask anyone to sign in again.
+#
+# Node.js is provisioned here rather than declared as a hard dependency: the
+# package has to install on releases whose own Node.js is older than 18, and a
+# dependency would make apt refuse it there instead of fixing it.
+
+set -e
+
+USER_NAME="workbuddy"
+GROUP_NAME="workbuddy"
+DATA_DIR="/var/lib/workbuddy-proxy"
+PREFIX="/usr/lib/workbuddy-proxy"
+STORE_DIR="$DATA_DIR/.workbuddy-proxy"
+OLD_UNIT="/etc/systemd/system/workbuddy-proxy.service"
+OLD_PREFIX="/opt/workbuddy-proxy"
+
+# adopt_previous_install moves an older unit out of the way and carries the
+# existing sign-in data into the service account's home.
+adopt_previous_install() {
+  # the older unit lives where systemd looks first; a copy of it is kept so
+  # nothing is destroyed, and the package's own unit takes over
+  if [ -f "$OLD_UNIT" ]; then
+    if ! grep -q "usr/lib/workbuddy-proxy" "$OLD_UNIT" 2>/dev/null; then
+      mv -f "$OLD_UNIT" "$OLD_UNIT.pre-package" 2>/dev/null || rm -f "$OLD_UNIT"
+      echo "  an earlier service unit was replaced"
+    fi
+  fi
+
+  # the older helper pointed at the old location; the package provides its own
+  if [ -f /usr/local/bin/workbuddy-proxy ] &&
+     grep -q "/opt/workbuddy-proxy" /usr/local/bin/workbuddy-proxy 2>/dev/null; then
+    rm -f /usr/local/bin/workbuddy-proxy
+    echo "  an earlier command helper was replaced"
+  fi
+
+  # the older program files under /opt are dead weight once the package is in
+  # place: the unit no longer points there and nothing reads them. They are
+  # moved to a backup name rather than deleted, so an upgrade destroys nothing.
+  if [ -d "$OLD_PREFIX" ] && [ ! -e "$OLD_PREFIX.disabled" ]; then
+    if mv -f "$OLD_PREFIX" "$OLD_PREFIX.disabled" 2>/dev/null; then
+      echo "  the earlier program files were moved to $OLD_PREFIX.disabled"
+    fi
+  fi
+
+  # carry the accounts over, newest data wins, and never overwrite a store the
+  # service account already has
+  mkdir -p "$STORE_DIR"
+  if [ ! -f "$STORE_DIR/store.json" ]; then
+    for src in /root/.workbuddy-proxy/store.json \
+               /home/*/.workbuddy-proxy/store.json; do
+      [ -f "$src" ] || continue
+      # only a store that actually holds accounts is worth adopting
+      if grep -q '"uid"' "$src" 2>/dev/null; then
+        cp -f "$src" "$STORE_DIR/store.json" 2>/dev/null || continue
+        echo "  existing sign-in data adopted from $(dirname "$src")"
+        break
+      fi
+    done
+  fi
+  chown -R "$USER_NAME:$GROUP_NAME" "$DATA_DIR" 2>/dev/null || true
+  chmod 700 "$DATA_DIR" "$STORE_DIR" 2>/dev/null || true
+  chmod 600 "$STORE_DIR"/*.json 2>/dev/null || true
+}
+
+case "$1" in
+  configure)
+    if ! getent group "$GROUP_NAME" >/dev/null 2>&1; then
+      addgroup --system "$GROUP_NAME" >/dev/null 2>&1 || true
+    fi
+    if ! getent passwd "$USER_NAME" >/dev/null 2>&1; then
+      adduser --system --ingroup "$GROUP_NAME" --home "$DATA_DIR" \
+              --no-create-home --disabled-login --gecos "WorkBuddy proxy" \
+              "$USER_NAME" >/dev/null 2>&1 || true
+    fi
+    mkdir -p "$DATA_DIR"
+
+    echo ""
+    echo "  Checking for an earlier installation"
+    adopt_previous_install
+
+    # the launcher needs to be executable whatever the archive recorded
+    chmod 0755 "$PREFIX/start.sh" "$PREFIX/setup.sh" 2>/dev/null || true
+
+    echo ""
+    echo "  Checking the prerequisites"
+    if ! "$PREFIX/setup.sh"; then
+      echo ""
+      echo "  WorkBuddy Proxy is installed, but no Node.js 18 or newer is present."
+      echo "  Install one from https://nodejs.org/en/download, then run:"
+      echo "      sudo /usr/lib/workbuddy-proxy/setup.sh"
+      echo "      sudo systemctl restart workbuddy-proxy"
+      echo ""
+    fi
+
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      systemctl enable workbuddy-proxy.service >/dev/null 2>&1 || true
+      systemctl restart workbuddy-proxy.service >/dev/null 2>&1 || true
+    fi
+
+    cat <<'TEXT'
+
+  WorkBuddy Proxy is installed.
+
+  Panel       http://127.0.0.1:3000/
+  Sign in     http://127.0.0.1:3000/login
+  OpenAI base http://127.0.0.1:3000/v1
+
+  Status:  systemctl status workbuddy-proxy
+  Logs:    journalctl -u workbuddy-proxy -f
+  Tokens:  /var/lib/workbuddy-proxy/.workbuddy-proxy
+
+TEXT
+    ;;
+
+  abort-upgrade|abort-remove|abort-deconfigure)
+    ;;
+
+  *)
+    echo "postinst called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+exit 0

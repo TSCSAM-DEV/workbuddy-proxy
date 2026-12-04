@@ -1,0 +1,389 @@
+// src/pool.js — account selection with primary-first, fallback-second order.
+//
+// The order is deterministic and never round-robin: the primary account is
+// tried first, then the remaining accounts in the order they were added. An
+// account that fails is put on a short cooldown so the next request skips it,
+// and the request itself is retried on the following account.
+//
+// Capacity is tracked per account *and per model*, because WorkBuddy meters
+// each model separately. A model that ran out does not take the account out of
+// service; only its own bucket is marked. See quota.js.
+
+import { loadStore, saveStore } from "./store.js";
+import { needsRenewal, renewAccount, WBError } from "./auth.js";
+import {
+  isQuotaError,
+  isCreditError,
+  isBlockedError,
+  isGoneError,
+  noteQuotaError,
+  noteCreditError,
+  noteBlocked,
+  isOut,
+  stateOf,
+  outModels,
+  nextReset,
+} from "./quota.js";
+
+const COOLDOWN_AUTH_MS = 10 * 60 * 1000; // a refused token
+const COOLDOWN_TRANSIENT_MS = 60 * 1000; // a network or 5xx failure
+const COOLDOWN_BUSY_MS = 20 * 1000; // a plain 429 with no model code
+
+// Requests are metered per model, and the meter also counts how fast they
+// arrive. Keeping a few in flight per account, and spacing them slightly,
+// reaches the limit later than a burst does.
+const MAX_INFLIGHT = 4;
+const MIN_GAP_MS = 120;
+
+let store = null;
+const renewing = new Map();
+const gates = new Map();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function getStore() {
+  if (!store) store = loadStore();
+  return store;
+}
+
+export function reloadStore() {
+  store = loadStore();
+  return store;
+}
+
+export function persist() {
+  if (store) saveStore(store);
+}
+
+export function apiKey() {
+  return getStore().apiKey;
+}
+
+// rotateApiKey makes a new proxy key; every client using the old one must be
+// updated.
+export function rotateApiKey(key) {
+  const s = getStore();
+  s.apiKey = key;
+  saveStore(s);
+  return s.apiKey;
+}
+
+export function accounts() {
+  return getStore().accounts;
+}
+
+export function primaryId() {
+  return getStore().primaryId;
+}
+
+export function setPrimary(id) {
+  const s = getStore();
+  if (!s.accounts.some((a) => a.id === id)) throw new WBError("no such account", 0, 404);
+  s.primaryId = id;
+  saveStore(s);
+}
+
+export function addAccount(acc) {
+  const s = getStore();
+  // one record per uid + enterprise: signing the same account in again replaces
+  // its tokens instead of adding a duplicate
+  const same = s.accounts.find((a) => a.uid && a.uid === acc.uid && a.enterpriseId === acc.enterpriseId);
+  if (same) {
+    Object.assign(same, acc, { id: same.id, disabled: same.disabled, quota: same.quota, credits: same.credits });
+    if (!s.primaryId) s.primaryId = same.id;
+    saveStore(s);
+    return same;
+  }
+  s.accounts.push(acc);
+  if (!s.primaryId) s.primaryId = acc.id;
+  saveStore(s);
+  return acc;
+}
+
+export function removeAccount(id) {
+  const s = getStore();
+  s.accounts = s.accounts.filter((a) => a.id !== id);
+  if (s.primaryId === id) s.primaryId = s.accounts[0]?.id ?? "";
+  saveStore(s);
+}
+
+export function updateAccount(id, patch) {
+  const s = getStore();
+  const a = s.accounts.find((x) => x.id === id);
+  if (!a) throw new WBError("no such account", 0, 404);
+  Object.assign(a, patch);
+  saveStore(s);
+  return a;
+}
+
+// orderedAccounts is the selection order: the primary first, then the rest in
+// the order they were added. Disabled accounts and accounts cooling down are
+// left out unless nothing else is left.
+//
+// With a model given, an account whose bucket for that model is known to be
+// empty is pushed behind the ones that still have room, but never dropped:
+// the ledger can be stale and the real answer is the upstream response.
+export function orderedAccounts({ includeCooling = false, model = "" } = {}) {
+  const s = getStore();
+  const live = s.accounts.filter((a) => !a.disabled);
+  const primary = live.find((a) => a.id === s.primaryId);
+  const rest = live.filter((a) => a.id !== s.primaryId).sort((x, y) => x.savedAt - y.savedAt);
+  const all = primary ? [primary, ...rest] : rest;
+  if (includeCooling) return all;
+
+  const now = Date.now();
+  const resting = (a) => (a.cooldownUntil || 0) > now;
+  const spent = (a) => (model ? isOut(a, model) : false);
+
+  const tiers = [
+    all.filter((a) => !resting(a) && !spent(a)),
+    all.filter((a) => !resting(a) && spent(a)),
+    all.filter((a) => resting(a) && !spent(a)),
+    all.filter((a) => resting(a) && spent(a)),
+  ];
+  for (const t of tiers) if (t.length) return t;
+  return all;
+}
+
+// outFor answers two things about one model: whether every live account is
+// already known to be out of it, and when the first of them gets capacity back.
+// A caller uses it to avoid spending an attempt on a bucket that is empty, and
+// to decide whether waiting briefly is worth it.
+export function outFor(model) {
+  const live = getStore().accounts.filter((a) => !a.disabled);
+  if (!live.length) return { all: false, until: 0 };
+  let until = 0;
+  for (const a of live) {
+    if (!isOut(a, model)) return { all: false, until: 0 };
+    const s = stateOf(a, model);
+    const u = Math.max(Number(s?.blockedUntil) || 0, Number(s?.exhaustedUntil) || 0);
+    if (u && (!until || u < until)) until = u;
+  }
+  return { all: true, until };
+}
+
+// loadOf is how full this model's allowance is on the accounts that can still
+// serve it: the highest percentage any of them reports, so the answer is about
+// the worst case rather than the average. 100 means the model is out somewhere.
+export function loadOf(model) {
+  const live = getStore().accounts.filter((a) => !a.disabled);
+  if (!live.length) return { worst: 0, open: 0, total: 0 };
+  let worst = 0;
+  let open = 0;
+  for (const a of live) {
+    if (isOut(a, model)) continue;
+    open += 1;
+    const p = Number(stateOf(a, model)?.percent) || 0;
+    if (p > worst) worst = p;
+  }
+  return { worst: open ? worst : 100, open, total: live.length };
+}
+
+function cool(a, ms, error) {
+  a.cooldownUntil = Date.now() + ms;
+  a.lastError = String(error || "").slice(0, 300);
+  a.lastErrorAt = Date.now();
+  a.failures = (a.failures || 0) + 1;
+}
+
+function ok(a) {
+  a.failures = 0;
+  a.cooldownUntil = 0;
+  a.lastError = "";
+  a.lastErrorAt = 0;
+}
+
+// ---------------------------------------------------------------------------
+// per-account request gate
+// ---------------------------------------------------------------------------
+
+// acquire waits for a request slot on one account. The release function must
+// be called when the upstream call has finished, whatever the outcome.
+async function acquire(a) {
+  let g = gates.get(a.id);
+  if (!g) {
+    g = { active: 0, last: 0, queue: [] };
+    gates.set(a.id, g);
+  }
+  while (g.active >= MAX_INFLIGHT) {
+    await new Promise((resolve) => g.queue.push(resolve));
+  }
+  g.active += 1;
+  const wait = g.last + MIN_GAP_MS - Date.now();
+  if (wait > 0) await sleep(wait);
+  g.last = Date.now();
+  return () => {
+    g.active = Math.max(0, g.active - 1);
+    const next = g.queue.shift();
+    if (next) next();
+  };
+}
+
+// ---------------------------------------------------------------------------
+// token freshness
+// ---------------------------------------------------------------------------
+
+// usable returns an account whose access token is valid, renewing it first when
+// it is near its end. A renewal that fails marks the account and throws.
+async function usable(a) {
+  if (!needsRenewal(a)) return a;
+
+  const key = a.id;
+  if (renewing.has(key)) return renewing.get(key);
+
+  const p = (async () => {
+    try {
+      const next = await renewAccount(a);
+      Object.assign(a, next, { needsLogin: false });
+      ok(a);
+      persist();
+      return a;
+    } catch (e) {
+      const dead = e.status === 401 || e.code === 11217 || /sign in again|expired/i.test(e.message || "");
+      a.needsLogin = dead;
+      cool(a, dead ? COOLDOWN_AUTH_MS * 6 : COOLDOWN_TRANSIENT_MS, e.message);
+      persist();
+      throw e;
+    } finally {
+      renewing.delete(key);
+    }
+  })();
+
+  renewing.set(key, p);
+  return p;
+}
+
+// candidates returns the accounts to try, in order, already renewed where
+// needed. Use it as: for each candidate, attempt the call; on a retryable
+// failure mark it and move to the next candidate.
+export async function candidates({ model = "" } = {}) {
+  const list = orderedAccounts({ model });
+  const out = [];
+  for (const a of list) {
+    try {
+      out.push(await usable(a));
+    } catch {
+      // unusable right now: the next candidate decides
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// fallback
+// ---------------------------------------------------------------------------
+
+// runWithFallback tries fn(account) on each candidate in order and returns the
+// first success. A retryable failure (401, quota, 5xx, network) moves on; any
+// other error is thrown at once so a bad request is not retried everywhere.
+//
+// Pass `model` so a model-level allowance failure is recorded against that
+// model on that account instead of resting the whole account.
+export async function runWithFallback(fn, { onAttempt, model = "" } = {}) {
+  const list = await candidates({ model });
+  if (!list.length) {
+    throw new WBError("no usable account; open /login and sign in", 0, 401);
+  }
+
+  let lastErr = null;
+  for (const a of list) {
+    let release = () => {};
+    try {
+      release = await acquire(a);
+      onAttempt?.(a);
+      const result = await fn(a);
+      a.requests = (a.requests || 0) + 1;
+      a.lastUsedAt = Date.now();
+      ok(a);
+      persist();
+      return { result, account: a };
+    } catch (e) {
+      lastErr = e;
+
+      // The model itself is unusable: trying every account would only produce
+      // the same answer, so this stops here.
+      if (isGoneError(e)) throw e;
+
+      // A model allowance that ran out. The account stays in service for every
+      // other model; only this bucket is marked, with the reset stamp.
+      if (isQuotaError(e)) {
+        if (model) noteQuotaError(a, model, e);
+        a.quotaHits = (a.quotaHits || 0) + 1;
+        persist();
+        continue;
+      }
+
+      // The credit balance is empty. Zero-credit models still work, so this
+      // rests only the paid models of that account.
+      if (isCreditError(e)) {
+        noteCreditError(a, e);
+        a.quotaHits = (a.quotaHits || 0) + 1;
+        persist();
+        continue;
+      }
+
+      // A paywalled model for this account's user type.
+      if (isBlockedError(e)) {
+        if (model) noteBlocked(a, model, e);
+        persist();
+        continue;
+      }
+
+      const retryable =
+        e?.retryable === true ||
+        e?.status === 401 ||
+        e?.status === 403 ||
+        e?.status === 429 ||
+        e?.status >= 500 ||
+        /quota|credit|limit|exceed|exhaust/i.test(e?.message || "");
+
+      const authGone = e?.status === 401 || e?.status === 403;
+      if (authGone) a.needsLogin = true;
+      const ms = authGone ? COOLDOWN_AUTH_MS : e?.status === 429 ? COOLDOWN_BUSY_MS : COOLDOWN_TRANSIENT_MS;
+      cool(a, ms, e?.message);
+      persist();
+
+      if (!retryable) throw e;
+    } finally {
+      release();
+    }
+  }
+  throw lastErr;
+}
+
+// ---------------------------------------------------------------------------
+// reporting
+// ---------------------------------------------------------------------------
+
+export function summary() {
+  const s = getStore();
+  const now = Date.now();
+  return s.accounts.map((a) => ({
+    id: a.id,
+    label: a.label,
+    uid: a.uid,
+    enterpriseId: a.enterpriseId,
+    enterpriseName: a.enterpriseName,
+    primary: a.id === s.primaryId,
+    disabled: a.disabled,
+    needsLogin: a.needsLogin,
+    cooling: a.cooldownUntil > now,
+    cooldownSeconds: a.cooldownUntil > now ? Math.ceil((a.cooldownUntil - now) / 1000) : 0,
+    expires: a.expires,
+    refreshExpiresAt: a.refreshExpiresAt,
+    requests: a.requests,
+    failures: a.failures,
+    quotaHits: a.quotaHits || 0,
+    credits: a.credits || 0,
+    creditUntil: a.creditUntil || 0,
+    credit: a.credit ?? null,
+    out: outModels(a).map((x) => ({ model: x.model, until: x.until, blocked: x.blocked, credit: x.credit === true })),
+    resetAt: nextReset(a),
+    lastError: a.lastError,
+    lastUsedAt: a.lastUsedAt,
+  }));
+}
+
+// orderPreview is the selection order as the UI shows it.
+export function orderPreview(model = "") {
+  return orderedAccounts({ includeCooling: true, model }).map((a) => ({ id: a.id, label: a.label }));
+}

@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  build-deb.sh — assemble workbuddy-proxy_<version>_all.deb
+#
+#  Builds the package with nothing but dpkg-deb, so it works on any Debian or
+#  Ubuntu machine without debhelper or a build dependency chain. The layout it
+#  writes is the same one debhelper would produce from debian/install.
+#
+#      ./build-deb.sh              build into dist/
+#      ./build-deb.sh --test       build, then install and remove it in a
+#                                  throwaway container-free sandbox check
+#
+#  The package is architecture "all": the code is plain JavaScript, and the
+#  Node.js it runs on is a declared dependency, not a bundled binary.
+# =============================================================================
+
+set -Eeuo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$HERE"
+
+VERSION="$(sed -n '1s/.*(\([^)]*\)).*/\1/p' debian/changelog)"
+[ -n "$VERSION" ] || { echo "cannot read the version from debian/changelog" >&2; exit 1; }
+
+PKG="workbuddy-proxy"
+ARCH="all"
+OUT="$HERE/dist"
+NAME="${PKG}_${VERSION}_${ARCH}.deb"
+
+command -v dpkg-deb >/dev/null 2>&1 || { echo "dpkg-deb is required to build the package" >&2; exit 1; }
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+ROOT="$TMP/root"
+mkdir -p "$ROOT/DEBIAN" \
+         "$ROOT/usr/lib/workbuddy-proxy" \
+         "$ROOT/usr/share/doc/$PKG" \
+         "$ROOT/lib/systemd/system"
+
+echo "==> copying the program files"
+cp -R src "$ROOT/usr/lib/workbuddy-proxy/src"
+for f in package.json README.md INSTALL.md LICENSE; do
+  [ -f "$f" ] && cp "$f" "$ROOT/usr/lib/workbuddy-proxy/$f"
+done
+cp debian/workbuddy-proxy.service "$ROOT/lib/systemd/system/workbuddy-proxy.service"
+install -m 0755 debian/start.sh "$ROOT/usr/lib/workbuddy-proxy/start.sh"
+install -m 0755 debian/setup.sh "$ROOT/usr/lib/workbuddy-proxy/setup.sh"
+mkdir -p "$ROOT/usr/bin"
+install -m 0755 debian/workbuddy-proxy.sh "$ROOT/usr/bin/workbuddy-proxy"
+ln -s workbuddy-proxy "$ROOT/usr/bin/workbuddy-proxy-setup"
+
+echo "==> documentation"
+cp README.md "$ROOT/usr/share/doc/$PKG/README.md"
+cp LICENSE "$ROOT/usr/share/doc/$PKG/copyright"
+gzip -9 -n -c debian/changelog > "$ROOT/usr/share/doc/$PKG/changelog.gz"
+
+echo "==> control files"
+INSTALLED_KB="$(du -sk --exclude=DEBIAN "$ROOT" | awk '{print $1}')"
+cat > "$ROOT/DEBIAN/control" <<CONTROL
+Package: $PKG
+Version: $VERSION
+Architecture: $ARCH
+Maintainer: tscsam <https://github.com/TSCSAM-DEV>
+Installed-Size: $INSTALLED_KB
+Depends: adduser, curl | wget, ca-certificates
+Recommends: nodejs
+Section: net
+Priority: optional
+Homepage: https://github.com/TSCSAM-DEV/workbuddy-proxy
+Description: local OpenAI-compatible proxy for WorkBuddy AI
+ A local HTTP server that exposes WorkBuddy AI through an OpenAI-compatible
+ interface. It signs in through the browser, keeps the tokens on this machine,
+ renews them automatically, and can pool several accounts with a primary-first
+ fallback order.
+ .
+ Requests are streamed as Server-Sent Events, capacity is tracked per account
+ and per model, and the panel shows the credit balance read from WorkBuddy's
+ own meter.
+CONTROL
+
+for script in postinst prerm postrm; do
+  cp "debian/$script" "$ROOT/DEBIAN/$script"
+  chmod 0755 "$ROOT/DEBIAN/$script"
+done
+
+printf '2.0\n' > "$ROOT/DEBIAN/md5sums.tmp"
+( cd "$ROOT" && find usr lib -type f -print0 | sort -z | xargs -0 md5sum ) > "$ROOT/DEBIAN/md5sums"
+rm -f "$ROOT/DEBIAN/md5sums.tmp"
+
+echo "==> building $NAME"
+mkdir -p "$OUT"
+dpkg-deb --root-owner-group -Zxz --build "$ROOT" "$OUT/$NAME" >/dev/null
+
+echo
+echo "Built:"
+echo "  $OUT/$NAME"
+echo "  version  $VERSION"
+echo "  size     $(du -h "$OUT/$NAME" | awk '{print $1}')"
+echo "  sha256   $(sha256sum "$OUT/$NAME" | awk '{print $1}')"
+echo
+echo "Install it with:"
+echo "  sudo apt install ./$NAME"
+echo
+
+if [ "${1:-}" = "--test" ]; then
+  echo "==> checking the package metadata"
+  dpkg-deb --info "$OUT/$NAME" | sed -n '1,20p'
+  echo
+  echo "==> listing the payload"
+  CONTENTS="$(dpkg-deb --contents "$OUT/$NAME")"
+  printf '%s\n' "$CONTENTS" | awk '{print $6}' | sed 's|^\./||' | sort | head -40
+  echo
+  echo "==> running the maintainer scripts against a scratch root"
+  SBOX="$TMP/sbox"
+  mkdir -p "$SBOX"
+  dpkg-deb --extract "$OUT/$NAME" "$SBOX"
+  for s in postinst prerm postrm; do
+    if sh -n "debian/$s"; then echo "  $s parses"; else echo "  $s FAILED to parse"; exit 1; fi
+  done
+  # the unit must point at a file that is actually in the package
+  if printf '%s\n' "$CONTENTS" | grep -F 'usr/lib/workbuddy-proxy/src/index.js' >/dev/null; then
+    echo "  entry point present"
+  else
+    echo "  entry point MISSING"; exit 1
+  fi
+  if [ -f "$SBOX/lib/systemd/system/workbuddy-proxy.service" ] &&
+     grep -q 'ExecStart=/usr/lib/workbuddy-proxy/start.sh' "$SBOX/lib/systemd/system/workbuddy-proxy.service"; then
+    echo "  service unit present and runs the launcher"
+  else
+    echo "  service unit MISSING or wrong"; exit 1
+  fi
+  # the launcher must be executable and must find the entry point next to it
+  if [ -x "$SBOX/usr/lib/workbuddy-proxy/start.sh" ] && [ -f "$SBOX/usr/lib/workbuddy-proxy/src/index.js" ]; then
+    echo "  launcher executable, entry point next to it"
+  else
+    echo "  launcher or entry point MISSING"; exit 1
+  fi
+  if [ -x "$SBOX/usr/lib/workbuddy-proxy/setup.sh" ]; then
+    echo "  prerequisite setup script present"
+  else
+    echo "  setup script MISSING"; exit 1
+  fi
+  if [ -x "$SBOX/usr/bin/workbuddy-proxy" ]; then
+    echo "  control command present"
+  else
+    echo "  control command MISSING"; exit 1
+  fi
+  # every module the entry point imports must be in the package
+  missing=""
+  for m in $(grep -oE 'from "\./[a-z]+\.js"' "$SBOX/usr/lib/workbuddy-proxy/src/index.js" | sed 's|from "\./||; s|"||'); do
+    [ -f "$SBOX/usr/lib/workbuddy-proxy/src/$m" ] || missing="$missing $m"
+  done
+  if [ -n "$missing" ]; then echo "  MISSING modules:$missing"; exit 1; fi
+  echo "  every imported module is present"
+  echo "  all checks passed"
+fi

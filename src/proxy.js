@@ -1,0 +1,576 @@
+// src/proxy.js — OpenAI-compatible surface over WorkBuddy AI's chat API.
+
+import { createHash, randomBytes } from "node:crypto";
+import { SITE, WBError, domainOf, enterpriseHeaders } from "./auth.js";
+import { refreshCredits, spendCredits } from "./credits.js";
+import { runWithFallback, orderedAccounts, outFor, persist } from "./pool.js";
+import {
+  setPairs,
+  setPromotions,
+  fallbackChain,
+  noteUsage,
+  noteSuccess,
+  isGoneError,
+  isQuotaError,
+  isCreditError,
+  resetOf,
+} from "./quota.js";
+
+const OPENAI_SDK = "6.25.0";
+const NODE = "v22.21.1";
+const SDK_OS = { darwin: "MacOS", win32: "Windows", linux: "Linux", freebsd: "FreeBSD", openbsd: "OpenBSD", android: "Android" };
+const SDK_ARCH = { x64: "x64", arm64: "arm64", arm: "arm", ia32: "x32", x32: "x32" };
+
+const chatUrl = () => SITE.endpoint + "/v2/chat/completions";
+const hex = (n = 16) => randomBytes(n).toString("hex");
+
+// WorkBuddy's chat API expects a system prompt in the first slot. Clients that
+// open with a user message get this one prepended.
+const DEFAULT_SYSTEM = "You are a helpful assistant.";
+
+// ---------------------------------------------------------------------------
+// headers
+// ---------------------------------------------------------------------------
+
+function baseHeaders(a) {
+  const h = new Headers();
+  h.set("Authorization", "Bearer " + a.access);
+  h.set("X-User-Id", a.uid ?? "");
+  h.set("X-Domain", domainOf(a));
+  h.set("X-Product", "SaaS");
+  h.set("X-IDE-Type", "WorkBuddy");
+  h.set("User-Agent", `WorkBuddy/${SITE.app} ${SITE.appName}/${SITE.app} CLI/${SITE.cli}`);
+  h.set("X-Requested-With", "XMLHttpRequest");
+  h.set("X-Agent-Intent", "craft");
+  h.set("X-Agent-Purpose", "conversation");
+  h.set("X-IDE-Name", "WorkBuddy");
+  h.set("X-IDE-Version", SITE.app);
+  for (const [k, v] of Object.entries(enterpriseHeaders(a))) h.set(k, v);
+  return h;
+}
+
+function chatHeaders(a, ids) {
+  const h = baseHeaders(a);
+  h.set("Content-Type", "application/json");
+  h.set("Accept", "application/json");
+  h.set("X-Agent-Type", "main");
+  h.set("X-Agent-Runtime", SITE.runtime);
+  h.set("X-Stainless-Retry-Count", "0");
+  h.set("X-Stainless-Timeout", "1200");
+  h.set("X-Stainless-Lang", "js");
+  h.set("X-Stainless-Package-Version", OPENAI_SDK);
+  h.set("X-Stainless-OS", SDK_OS[process.platform] ?? `Other:${process.platform}`);
+  h.set("X-Stainless-Arch", SDK_ARCH[process.arch] ?? `other:${process.arch}`);
+  h.set("X-Stainless-Runtime", "node");
+  h.set("X-Stainless-Runtime-Version", NODE);
+  if (ids) {
+    h.set("X-Conversation-ID", ids.conversation);
+    h.set("X-Conversation-Request-ID", ids.turn);
+    h.set("X-Conversation-Message-ID", ids.message);
+    h.set("X-Request-ID", ids.message);
+  }
+  return h;
+}
+
+// ---------------------------------------------------------------------------
+// conversation identity
+// ---------------------------------------------------------------------------
+
+const SALT = "workbuddy-proxy";
+
+function idFor(kind, parts) {
+  const h = createHash("sha256").update(`${SALT}|${kind}|`);
+  for (const p of parts) h.update(String(p));
+  return h.digest("hex").slice(0, 32);
+}
+
+export function textOf(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((p) => (typeof p === "string" ? p : p?.type === "text" ? p.text ?? "" : p?.type ? `<${p.type}>` : ""))
+    .join("");
+}
+
+function conversationParts(body) {
+  const given =
+    body?.conversation_id ||
+    body?.metadata?.conversation_id ||
+    (typeof body?.user === "string" && body.user.trim() ? body.user.trim() : "");
+  if (given) return ["conversation:", String(given)];
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  for (const m of msgs) {
+    if (m?.role !== "user") continue;
+    const t = textOf(m.content);
+    if (t) return ["first:", t.slice(0, 4000)];
+  }
+  return [];
+}
+
+function turnParts(body) {
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.role !== "user") continue;
+    const t = textOf(msgs[i].content);
+    if (t) return [`u${i}:`, t.slice(0, 4000)];
+  }
+  return [];
+}
+
+function idsFor(body, who = "") {
+  const conv = conversationParts(body);
+  const turn = turnParts(body);
+  const own = (kind, parts) => (who ? idFor(kind, [`account:${who}|`, ...parts]) : idFor(kind, parts));
+  return {
+    conversation: conv.length ? own("conversation", conv) : "",
+    turn: turn.length ? own("turn", [...conv, "|", ...turn]) : hex(),
+    message: hex(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// body rewriting
+// ---------------------------------------------------------------------------
+
+export function normalizeBody(body) {
+  const b = { ...body };
+  if (b.max_completion_tokens !== undefined) {
+    if (b.max_tokens === undefined) b.max_tokens = b.max_completion_tokens;
+    delete b.max_completion_tokens;
+  }
+  if (Array.isArray(b.messages)) {
+    b.messages = b.messages.map((m) => {
+      let msg = m;
+      if (msg?.role === "developer") msg = { ...msg, role: "system" };
+      if (msg?.role === "tool") {
+        msg = { ...msg, content: typeof msg.content === "string" ? msg.content : textOf(msg.content) };
+      }
+      if (msg?.role === "system" && typeof msg.content !== "string") {
+        msg = { ...msg, content: textOf(msg.content) };
+      }
+      return msg;
+    });
+    // WorkBuddy refuses a conversation whose first message is not a system
+    // prompt (code 11128), so lead with one when the client did not.
+    if (b.messages[0]?.role !== "system") {
+      b.messages = [{ role: "system", content: DEFAULT_SYSTEM }, ...b.messages];
+    }
+  }
+  // WorkBuddy refuses a non-streamed chat, so the upstream call is always
+  // streamed; the proxy decides whether to hand the stream to the caller.
+  b.stream = true;
+  if (b.stream_options === undefined) b.stream_options = { include_usage: true };
+  return b;
+}
+
+// ---------------------------------------------------------------------------
+// models
+// ---------------------------------------------------------------------------
+
+// FALLBACK_MODELS mirrors the free plan's catalog, used only when /v3/config
+// cannot be read. [id, name, context, max out, images, reasoning]
+const FALLBACK_MODELS = [
+  ["auto", "Auto", 176000, 24000, true, false],
+  ["max-model", "Max", 272000, 72000, true, true],
+  ["hy4std", "Hy4", 960000, 64000, true, true],
+  ["hy4flash", "Hy4 flash", 960000, 64000, true, true],
+  ["hy4flash-free", "Hy4 flash (free)", 960000, 64000, true, true],
+  ["deepseek-v4.1-flash", "Deepseek-V4.1-Flash", 1000000, 393216, true, true],
+  ["deepseek-v4.1-flash-sg", "Deepseek-V4.1-Flash SG", 1000000, 128000, true, true],
+  ["gpt-6.2-astra", "GPT-6.2-Astra", 1000000, 128000, true, true],
+  ["gpt-6-astra", "GPT-6-Astra", 1000000, 128000, true, true],
+  ["gpt-6.2-sol", "GPT-6.2-Sol", 1000000, 128000, true, true],
+  ["gpt-6.1-sol", "GPT-6.1-Sol", 1000000, 128000, true, true],
+  ["gpt-6-sol", "GPT-6-Sol", 1000000, 128000, true, true],
+  ["gpt-6.1-terra", "GPT-6.1-Terra", 1000000, 128000, true, true],
+  ["gpt-6-luna", "GPT-6-Luna", 1000000, 128000, true, true],
+  ["gpt-5.6-sol", "GPT-5.6-Sol", 1000000, 128000, true, true],
+  ["gpt-5.6-terra", "GPT-5.6-Terra", 1000000, 128000, true, true],
+  ["gpt-5.6-luna", "GPT-5.6-Luna", 1000000, 128000, true, true],
+  ["grok-4.7", "Grok-4.7", 500000, 128000, true, true],
+  ["gemini-3.8-flash", "Gemini-3.8-Flash", 1000000, 65536, true, true],
+  ["gemini-4-hydrogen", "Gemini-4-Hydrogen", 1000000, 65536, true, true],
+  ["gemini-4-argon", "Gemini-4-Argon", 1000000, 65536, true, true],
+  ["glm-5.4", "GLM-5.4", 1000000, 32768, true, true],
+  ["glm-5.3", "GLM-5.3", 1000000, 64000, true, true],
+  ["glm-5.3-flash", "GLM-5.3-Flash", 1000000, 131072, true, true],
+  ["kimi-k3.1-pro", "Kimi-K3.1-Pro", 1000000, 32000, true, true],
+  ["kimi-k3.1-pro-highspeed", "Kimi-K3.1-Pro-Highspeed", 1000000, 32000, true, true],
+  ["kimi-k3", "Kimi-K3", 1000000, 32000, true, true],
+  ["step-5", "Step-5", 1000000, 64000, true, true],
+  ["minimax-m3.1-flash", "MiniMax-M3.1-Flash", 1000000, 128000, true, true],
+];
+
+let modelsCache = { at: 0, models: null };
+
+// listModels reads the signed-in plan's own model list from /v3/config, and
+// falls back to the built-in table when that cannot be read.
+export async function listModels({ ttlMs = 5 * 60 * 1000, force = false } = {}) {
+  if (!force && modelsCache.models && Date.now() - modelsCache.at < ttlMs) return modelsCache.models;
+
+  let models = null;
+  try {
+    const { result } = await runWithFallback(async (a) => {
+      const h = baseHeaders(a);
+      h.set("Accept", "application/json");
+      const res = await fetch(SITE.endpoint + "/v3/config", { headers: h, signal: AbortSignal.timeout(15000) });
+      if (!res.ok) throw new WBError(`config: HTTP ${res.status}`, 0, res.status, true);
+      const env = await res.json().catch(() => ({}));
+      if (env.code) throw new WBError(`config: ${env.msg || "error"} (${env.code})`, env.code, res.status, true);
+      return env.data ?? {};
+    });
+
+    const cfg = result ?? {};
+    // the plan's own free/paid twin table decides which models may stand in for
+    // each other when one runs out
+    setPairs(cfg.productFeaturesConfig?.ModelRateLimitCap?.lines);
+    // and its promotion schedule decides which models cost no credits right now
+    setPromotions(cfg.modelPromotions);
+    const byId = new Map((cfg.models ?? []).filter((m) => m?.id).map((m) => [m.id, m]));
+    const out = [];
+    const seen = new Set();
+    const add = (id) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const d = byId.get(id);
+      out.push({
+        id,
+        name: d?.name || id,
+        context: d?.maxInputTokens ?? 0,
+        output: d?.maxOutputTokens ?? 0,
+        images: d?.supportsImages === true,
+        reasoning: !!d?.supportsReasoning,
+        free: /-free$/.test(id),
+      });
+    };
+    for (const agent of cfg.agents ?? []) {
+      if (agent?.name !== "cli") continue;
+      for (const id of agent.models ?? []) add(id);
+    }
+    for (const d of cfg.models ?? []) {
+      if (typeof d?.id === "string" && d.id.startsWith("custom:")) add(d.id);
+    }
+    if (out.length) models = out;
+  } catch {
+    models = null;
+  }
+
+  if (!models) {
+    models = FALLBACK_MODELS.map(([id, name, context, output, images, reasoning]) => ({
+      id,
+      name,
+      context,
+      output,
+      images,
+      reasoning,
+      free: /-free$/.test(id),
+    }));
+  }
+
+  modelsCache = { at: Date.now(), models };
+  return models;
+}
+
+export function invalidateModels() {
+  modelsCache = { at: 0, models: null };
+}
+
+export function openaiModelList(models) {
+  return {
+    object: "list",
+    data: models.map((m) => ({
+      id: m.id,
+      object: "model",
+      created: 0,
+      owned_by: "workbuddy",
+    })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// chat
+// ---------------------------------------------------------------------------
+
+// Cost control: a model with an empty bucket can be served by its free/paid
+// twin from the site's own ModelRateLimitCap table. Set WB_TWIN=0 to keep every
+// request on exactly the model the client named.
+const TWIN_ENABLED = process.env.WB_TWIN !== "0";
+// When every account is out for a model but capacity returns within this many
+// milliseconds, one request waits for it instead of failing.
+const WAIT_MAX_MS = Number(process.env.WB_WAIT_MAX ?? 15000);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function parseError(text, res) {
+  let msg = String(text || "").slice(0, 400);
+  let code = 0;
+  let resetAt = 0;
+  try {
+    const env = JSON.parse(text);
+    code = Number.parseInt(env.code, 10) || 0;
+    msg = env.msg || env.message || env.error?.message || msg;
+    resetAt = Number(env.resetAt) || 0;
+  } catch {}
+  const err = new WBError(
+    `WorkBuddy: ${msg || res.statusText} (HTTP ${res.status}${code ? `, code ${code}` : ""})`,
+    code,
+    res.status,
+    true,
+  );
+  if (resetAt) err.resetAt = resetAt;
+  return err;
+}
+
+// recordUsage reads the SSE stream on its way through and keeps the ledger
+// current: the last chunk carries usage.quota and usage.credit.
+function recordUsage(upstream, account, model) {
+  if (!upstream.body) return upstream;
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let usage = null;
+
+  const scan = (chunk, flush) => {
+    buf += decoder.decode(chunk, { stream: !flush });
+    const lines = buf.split("\n");
+    buf = flush ? "" : (lines.pop() ?? "");
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s.startsWith("data:")) continue;
+      const d = s.slice(5).trim();
+      if (!d || d === "[DONE]") continue;
+      try {
+        const j = JSON.parse(d);
+        if (j.usage) usage = j.usage;
+      } catch {}
+    }
+  };
+
+  const settle = () => {
+    if (!usage) return;
+    try {
+      // clear a stale mark first, then write what this answer just reported —
+      // the order matters when the answer is the one that filled the bucket
+      noteSuccess(account, model);
+      noteUsage(account, model, usage);
+      // a charged answer comes off the last credit snapshot
+      spendCredits(account, usage.credit);
+      persist();
+    } catch {}
+  };
+
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          scan(new Uint8Array(), true);
+          settle();
+          controller.close();
+          return;
+        }
+        scan(value);
+        controller.enqueue(value);
+      } catch (e) {
+        settle();
+        controller.error(e);
+      }
+    },
+    cancel(reason) {
+      settle();
+      return reader.cancel(reason).catch(() => {});
+    },
+  });
+
+  return new Response(body, {
+    status: upstream.status,
+    statusText: upstream.statusText,
+    headers: upstream.headers,
+  });
+}
+
+// chainFor builds the order of models to try for one request; see
+// fallbackChain in quota.js for the reasoning behind the order.
+function chainFor(requested) {
+  return fallbackChain(requested, { twin: TWIN_ENABLED });
+}
+
+// chatCompletion sends a chat upstream, always streamed. It picks an account
+// with primary-first fallback and returns the upstream SSE Response.
+//
+// The candidate list is ordered by the per-model ledger, so an account whose
+// allowance for this model is already known to be empty is tried last instead
+// of first. When every account is out, the other zero-credit models of the plan
+// and then the site's free/paid twin are offered, because each of them draws on
+// a separate allowance.
+export async function chatCompletion(rawBody, { signal } = {}) {
+  const body = normalizeBody(rawBody);
+  if (!body.model) throw new WBError("model is required", 0, 400);
+  if (!Array.isArray(body.messages) || !body.messages.length) throw new WBError("messages is required", 0, 400);
+
+  const requested = body.model;
+  const chain = chainFor(requested);
+
+  let lastErr = null;
+  let waitUntil = 0;
+
+  for (const model of chain) {
+    const last = model === chain[chain.length - 1];
+    // A model the ledger already knows is empty on every account is skipped
+    // untouched: the request would only spend one attempt to be told the same
+    // thing, and a later model in the chain draws on a separate allowance.
+    // The last model is always attempted, because the ledger can be stale and
+    // a fresh answer is better than an invented one.
+    if (!last && outFor(model).all) continue;
+
+    const attempt = model === requested ? body : { ...body, model };
+    let err = null;
+    let waited = false;
+
+    for (let round = 0; round < 2; round++) {
+      // On the last model there is nothing else to try. When the ledger says
+      // every account is out but the first allowance returns within the wait
+      // budget, sleeping is cheaper than handing the client a 429 it has to
+      // retry itself.
+      if (round === 0 && last) {
+        const known = outFor(model);
+        const late = known.until - Date.now();
+        if (known.all && late > 0 && late <= WAIT_MAX_MS) {
+          waited = true;
+          await sleep(late + 250);
+        }
+      }
+
+      try {
+        const { result, account } = await runWithFallback(
+          async (a) => {
+            const ids = idsFor(attempt, `${a.uid ?? ""}|${a.enterpriseId ?? ""}`);
+            const res = await fetch(chatUrl(), {
+              method: "POST",
+              headers: chatHeaders(a, ids),
+              body: JSON.stringify(attempt),
+              // the caller's hang-up aborts this call; the timeout is the backstop
+              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20 * 60 * 1000)]) : AbortSignal.timeout(20 * 60 * 1000),
+            });
+            if (!res.ok) throw parseError(await res.text().catch(() => ""), res);
+            return { res, account: a };
+          },
+          { model },
+        );
+        return {
+          res: recordUsage(result.res, result.account, model),
+          body: attempt,
+          model,
+          requested,
+          account: result.account,
+        };
+      } catch (e) {
+        err = e;
+        // the caller hung up: stop the whole chain, no other account is worth
+        // spending on a request nobody is waiting for
+        if (signal?.aborted) throw e;
+        // a missing model is the same answer on every account and every twin
+        if (isGoneError(e)) throw e;
+        // capacity returns soon: one bounded wait beats a 429 the client must
+        // handle itself. An empty credit balance is not a wait — it refills on
+        // its own schedule, so the next model is the cheaper answer.
+        if (round === 0 && !waited && last && isQuotaError(e) && !isCreditError(e)) {
+          const st = resetOf(e);
+          waitUntil = waitUntil || st;
+          const late = waitUntil - Date.now();
+          if (late > 0 && late <= WAIT_MAX_MS) {
+            waited = true;
+            await sleep(late + 250);
+            continue;
+          }
+        }
+        break;
+      }
+    }
+    lastErr = err;
+  }
+
+  throw lastErr ?? new WBError("no account could serve this model", 0, 429);
+}
+
+// collectStream drains an SSE chat stream into one non-streamed answer.
+export async function collectStream(res, { model: echo = "" } = {}) {
+  const text = await res.text();
+  let content = "";
+  let reasoning = "";
+  let role = "assistant";
+  let finish = null;
+  let usage = null;
+  let model = "";
+  let id = "";
+  let created = Math.floor(Date.now() / 1000);
+  const tools = new Map();
+
+  const handle = (v) => {
+    if (v.id) id = v.id;
+    if (v.model) model = v.model;
+    if (v.created) created = v.created;
+    if (v.usage) usage = v.usage;
+    const c = v.choices?.[0];
+    if (!c) return;
+    const d = c.delta ?? {};
+    if (d.role) role = d.role;
+    if (typeof d.content === "string") content += d.content;
+    if (typeof d.reasoning_content === "string") reasoning += d.reasoning_content;
+    else if (typeof d.reasoning === "string") reasoning += d.reasoning;
+    if (Array.isArray(d.tool_calls)) {
+      for (const tc of d.tool_calls) {
+        const i = tc.index ?? 0;
+        const cur = tools.get(i) ?? { id: "", type: "function", function: { name: "", arguments: "" } };
+        if (tc.id) cur.id = tc.id;
+        if (tc.type) cur.type = tc.type;
+        if (tc.function?.name) cur.function.name += tc.function.name;
+        if (typeof tc.function?.arguments === "string") cur.function.arguments += tc.function.arguments;
+        tools.set(i, cur);
+      }
+    }
+    if (c.finish_reason) finish = c.finish_reason;
+  };
+
+  for (const line of text.split("\n")) {
+    const s = line.trim();
+    if (!s.startsWith("data:")) continue;
+    const data = s.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    try {
+      handle(JSON.parse(data));
+    } catch {}
+  }
+
+  const message = { role, content: content || null };
+  if (reasoning) message.reasoning_content = reasoning;
+  if (tools.size) {
+    message.tool_calls = [...tools.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v);
+  }
+  const out = {
+    id: id || "chatcmpl-" + hex(12),
+    object: "chat.completion",
+    created,
+    model: echo || model,
+    choices: [{ index: 0, message, finish_reason: finish ?? (tools.size ? "tool_calls" : "stop") }],
+  };
+  if (usage) out.usage = usage;
+  return out;
+}
+
+export function streamHeaders() {
+  return {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  };
+}
+
+// orderPreview is the selection order as the UI shows it.
+export function orderPreview(model = "") {
+  return orderedAccounts({ includeCooling: true, model }).map((a) => ({
+    id: a.id,
+    label: a.label,
+  }));
+}

@@ -1,0 +1,6 @@
+src usr/lib/workbuddy-proxy
+package.json usr/lib/workbuddy-proxy
+README.md usr/lib/workbuddy-proxy
+INSTALL.md usr/lib/workbuddy-proxy
+LICENSE usr/lib/workbuddy-proxy
+debian/workbuddy-proxy.service lib/systemd/system

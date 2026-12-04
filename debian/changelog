@@ -1,0 +1,48 @@
+workbuddy-proxy (1.0.5) stable; urgency=medium
+
+  * Accept the object form of tool_choice. WorkBuddy's parser types that field
+    as a string and answered code 11101 to an object, so a client forcing one
+    named tool failed. A named tool is now expressed by narrowing the declared
+    tools, which is the same request upstream understands.
+  * Drop the fields upstream accepts but ignores (n, logprobs, top_logprobs)
+    instead of letting a client believe it got them.
+
+workbuddy-proxy (1.0.4) stable; urgency=medium
+
+  * Never close an idle keep-alive connection. A fixed window only moved the
+    race: the server closed the socket, the client kept it in its pool, and the
+    next request written on it failed with EPIPE. TCP keepalive now detects a
+    peer that really disappeared instead of a timer guessing.
+
+workbuddy-proxy (1.0.3) stable; urgency=medium
+
+  * The control command reads key, accounts and capacity from the running
+    server on loopback, so it works without root even though the store belongs
+    to the service account.
+
+workbuddy-proxy (1.0.2) stable; urgency=medium
+
+  * Move the program files of an earlier install.sh build out of /opt, so only
+    one copy of the code remains on the machine.
+
+workbuddy-proxy (1.0.1) stable; urgency=medium
+
+  * Replace an older unit left in /etc/systemd/system, so an upgrade from the
+    install.sh build actually runs the new code.
+  * Adopt the signed-in accounts from an earlier installation, so an upgrade
+    does not ask anyone to sign in again.
+  * Launcher resolves a Node.js at every start.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Thu, 04 Dec 2026 05:30:00 +0000
+
+workbuddy-proxy (1.0.0) stable; urgency=medium
+
+  * First public release.
+  * Browser sign-in, automatic token renewal, several accounts with
+    primary-first fallback.
+  * Per-account and per-model capacity ledger, stand-in model when a model
+    runs out, credit balance read from WorkBuddy's own meter.
+  * Panel with dashboard, accounts, capacity, models, setup and about pages.
+  * Installs a systemd service that starts at boot.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Thu, 04 Dec 2026 05:00:00 +0000

@@ -1,0 +1,10 @@
+#!/usr/bin/make -f
+# Minimal rules file: the package is plain files plus a service unit, so there
+# is nothing to build and dh_install places everything by name.
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+override_dh_auto_build:
+override_dh_auto_test:

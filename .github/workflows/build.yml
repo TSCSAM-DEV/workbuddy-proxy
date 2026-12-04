@@ -1,0 +1,33 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: syntax check
+        run: for f in src/*.js; do node --check "$f"; done
+
+      - name: build the Debian package
+        run: ./build-deb.sh --test
+
+      - name: build the Windows archive
+        run: ./build-windows.sh --test
+
+      - name: build the Linux installer
+        run: ./build-installer.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/*

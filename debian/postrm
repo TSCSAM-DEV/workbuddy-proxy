@@ -1,0 +1,26 @@
+#!/bin/sh
+# postrm — on a real removal, take the unit out of systemd's view. The token
+# directory under /var/lib is left alone: it holds a sign-in the user made, and
+# removing the package is not the same as asking to forget it.
+
+set -e
+
+case "$1" in
+  purge|remove)
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+
+if [ "$1" = "purge" ]; then
+  rm -rf /var/lib/workbuddy-proxy
+  if getent passwd workbuddy >/dev/null 2>&1; then
+    deluser --system workbuddy >/dev/null 2>&1 || true
+  fi
+  if getent group workbuddy >/dev/null 2>&1; then
+    delgroup --system workbuddy >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0

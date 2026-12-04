@@ -1,0 +1,79 @@
+#!/bin/sh
+# postinst — create the service account, install the unit, make sure a Node.js
+# exists, and start the service.
+#
+# The proxy keeps its tokens in the home directory of the account that runs it.
+# The package runs it as a dedicated system user with a home under /var/lib, so
+# the tokens never depend on a person's account and the service works before
+# anyone logs in.
+#
+# Node.js is provisioned here rather than declared as a hard dependency: the
+# package has to install on releases whose own Node.js is older than 18, and a
+# dependency would make apt refuse it there instead of fixing it.
+
+set -e
+
+USER_NAME="workbuddy"
+GROUP_NAME="workbuddy"
+DATA_DIR="/var/lib/workbuddy-proxy"
+PREFIX="/usr/lib/workbuddy-proxy"
+
+case "$1" in
+  configure)
+    if ! getent group "$GROUP_NAME" >/dev/null 2>&1; then
+      addgroup --system "$GROUP_NAME" >/dev/null 2>&1 || true
+    fi
+    if ! getent passwd "$USER_NAME" >/dev/null 2>&1; then
+      adduser --system --ingroup "$GROUP_NAME" --home "$DATA_DIR" \
+              --no-create-home --disabled-login --gecos "WorkBuddy proxy" \
+              "$USER_NAME" >/dev/null 2>&1 || true
+    fi
+    mkdir -p "$DATA_DIR"
+    chown "$USER_NAME:$GROUP_NAME" "$DATA_DIR" 2>/dev/null || true
+    chmod 700 "$DATA_DIR" 2>/dev/null || true
+
+    # the launcher needs to be executable whatever the archive recorded
+    chmod 0755 "$PREFIX/start.sh" "$PREFIX/setup.sh" 2>/dev/null || true
+
+    echo ""
+    echo "  Checking the prerequisites"
+    if ! "$PREFIX/setup.sh"; then
+      echo ""
+      echo "  WorkBuddy Proxy is installed, but no Node.js 18 or newer is present."
+      echo "  Install one from https://nodejs.org/en/download, then run:"
+      echo "      sudo /usr/lib/workbuddy-proxy/setup.sh"
+      echo "      sudo systemctl restart workbuddy-proxy"
+      echo ""
+    fi
+
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      systemctl enable workbuddy-proxy.service >/dev/null 2>&1 || true
+      systemctl restart workbuddy-proxy.service >/dev/null 2>&1 || true
+    fi
+
+    cat <<'TEXT'
+
+  WorkBuddy Proxy is installed.
+
+  Panel       http://127.0.0.1:3000/
+  Sign in     http://127.0.0.1:3000/login
+  OpenAI base http://127.0.0.1:3000/v1
+
+  Status:  systemctl status workbuddy-proxy
+  Logs:    journalctl -u workbuddy-proxy -f
+  Tokens:  /var/lib/workbuddy-proxy/.workbuddy-proxy
+
+TEXT
+    ;;
+
+  abort-upgrade|abort-remove|abort-deconfigure)
+    ;;
+
+  *)
+    echo "postinst called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+exit 0

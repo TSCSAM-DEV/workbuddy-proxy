@@ -1,0 +1,49 @@
+# =============================================================================
+#  Template for the WorkBuddy proxy service.
+#
+#  Do not install this file by hand. install.sh renders it with the values of
+#  the machine it runs on and writes the result to
+#  /etc/systemd/system/workbuddy-proxy.service.
+#
+#  The placeholders below are replaced by the installer:
+#    PREFIX   where the code lives, always free of spaces
+#    NODE     absolute path of a Node.js 18 or newer binary
+#    USER     the account that owns the tokens
+#    HOME     that account's home directory
+#    PORT     listening port
+#    HOST     listening address
+#    WANTED   multi-user.target for a system unit, default.target for a user one
+# =============================================================================
+
+[Unit]
+Description=WorkBuddy AI local proxy (OpenAI-compatible)
+Documentation=file://@PREFIX@/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Environment=HOME=@HOME@
+Environment=PORT=@PORT@
+Environment=HOST=@HOST@
+WorkingDirectory=@PREFIX@
+ExecStart=@NODE@ src/index.js
+
+# Starts by itself at boot and comes back if it ever falls over.
+Restart=on-failure
+RestartSec=3
+
+# The code lives under /opt and the tokens under the user's home, so the unit
+# keeps working even when the drive that holds the sources is not mounted.
+# Only directives that exist in old systemd releases are used here.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+SyslogIdentifier=workbuddy-proxy
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=@WANTED@

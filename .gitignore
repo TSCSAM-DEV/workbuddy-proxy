@@ -1,0 +1,11 @@
+node_modules/
+dist/
+build/
+*.log
+*.run
+*.deb
+*.zip
+*.tar.gz
+.DS_Store
+store.json
+tokens.json

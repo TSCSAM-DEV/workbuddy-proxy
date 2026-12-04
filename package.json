@@ -1,0 +1,31 @@
+{
+  "name": "workbuddy-proxy",
+  "version": "1.0.1",
+  "description": "OpenAI-compatible local proxy for WorkBuddy AI (www.workbuddy.ai) using browser OAuth sign-in",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "workbuddy-proxy": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "login": "node src/index.js --login-only",
+    "logout": "node src/index.js --logout",
+    "key": "node src/index.js --key",
+    "accounts": "node src/index.js --accounts",
+    "installer": "./build-installer.sh",
+    "test:installer": "./build-installer.sh --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "workbuddy",
+    "openai",
+    "proxy",
+    "oauth",
+    "llm"
+  ],
+  "license": "MIT",
+  "private": true
+}

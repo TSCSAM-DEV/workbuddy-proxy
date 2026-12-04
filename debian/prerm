@@ -1,0 +1,19 @@
+#!/bin/sh
+# prerm — stop the service before its files go away.
+
+set -e
+
+case "$1" in
+  remove|deconfigure)
+    if [ -d /run/systemd/system ]; then
+      systemctl stop workbuddy-proxy.service >/dev/null 2>&1 || true
+      systemctl disable workbuddy-proxy.service >/dev/null 2>&1 || true
+    fi
+    ;;
+  upgrade|failed-upgrade)
+    ;;
+  *)
+    ;;
+esac
+
+exit 0

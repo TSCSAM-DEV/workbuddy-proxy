@@ -1,0 +1,37 @@
+[Unit]
+Description=WorkBuddy AI local proxy (OpenAI-compatible)
+Documentation=file:///usr/lib/workbuddy-proxy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=workbuddy
+Group=workbuddy
+Environment=HOME=/var/lib/workbuddy-proxy
+Environment=PORT=3000
+Environment=HOST=127.0.0.1
+WorkingDirectory=/usr/lib/workbuddy-proxy
+# The launcher resolves a Node.js at every start, so an upgrade or a move of
+# the runtime never leaves the service pointing at a binary that is gone.
+ExecStart=/usr/lib/workbuddy-proxy/start.sh
+
+# Comes back if it ever falls over; started at boot by the package.
+Restart=on-failure
+RestartSec=3
+
+# The code lives under /usr and the tokens under /var/lib, so the unit keeps
+# working with a read-only /usr. Only directives that exist in old systemd
+# releases are used here.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ReadWritePaths=/var/lib/workbuddy-proxy
+
+SyslogIdentifier=workbuddy-proxy
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

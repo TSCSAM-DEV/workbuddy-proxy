@@ -1,0 +1,21 @@
+workbuddy-proxy (1.0.1) stable; urgency=medium
+
+  * Replace an older unit left in /etc/systemd/system, so an upgrade from the
+    install.sh build actually runs the new code.
+  * Adopt the signed-in accounts from an earlier installation, so an upgrade
+    does not ask anyone to sign in again.
+  * Launcher resolves a Node.js at every start.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Thu, 04 Dec 2026 05:30:00 +0000
+
+workbuddy-proxy (1.0.0) stable; urgency=medium
+
+  * First public release.
+  * Browser sign-in, automatic token renewal, several accounts with
+    primary-first fallback.
+  * Per-account and per-model capacity ledger, stand-in model when a model
+    runs out, credit balance read from WorkBuddy's own meter.
+  * Panel with dashboard, accounts, capacity, models, setup and about pages.
+  * Installs a systemd service that starts at boot.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Thu, 04 Dec 2026 05:00:00 +0000

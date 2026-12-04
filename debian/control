@@ -1,0 +1,22 @@
+Source: workbuddy-proxy
+Section: net
+Priority: optional
+Maintainer: tscsam <https://github.com/TSCSAM-DEV>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Homepage: https://github.com/TSCSAM-DEV/workbuddy-proxy
+Rules-Requires-Root: no
+
+Package: workbuddy-proxy
+Architecture: all
+Depends: adduser, curl | wget, ca-certificates
+Recommends: nodejs
+Description: local OpenAI-compatible proxy for WorkBuddy AI
+ A local HTTP server that exposes WorkBuddy AI through an OpenAI-compatible
+ interface. It signs in through the browser, keeps the tokens on this machine,
+ renews them automatically, and can pool several accounts with a primary-first
+ fallback order.
+ .
+ Requests are streamed as Server-Sent Events, capacity is tracked per account
+ and per model, and the panel shows the credit balance read from WorkBuddy's
+ own meter.

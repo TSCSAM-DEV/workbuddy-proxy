@@ -158,5 +158,19 @@ if [ "${1:-}" = "--test" ]; then
   done
   if [ -n "$missing" ]; then echo "  MISSING modules:$missing"; exit 1; fi
   echo "  every imported module is present"
+
+  # The fallback contract is the part that silently broke once: a moment of
+  # network loss has to move to the next account instead of ending the request.
+  echo
+  echo "==> checking the fallback contract"
+  FBTMP="$(mktemp -d)"
+  if HOME="$FBTMP" node "$HERE/test/fallback.mjs" >"$FBTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$FBTMP/out.log"
+  else
+    sed 's/^/  /' "$FBTMP/out.log"
+    echo "  the fallback contract FAILED"; rm -rf "$FBTMP"; exit 1
+  fi
+  rm -rf "$FBTMP"
+
   echo "  all checks passed"
 fi

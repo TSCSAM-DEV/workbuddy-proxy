@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-proxy",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "OpenAI-compatible local proxy for WorkBuddy AI (www.workbuddy.ai) using browser OAuth sign-in",
   "type": "module",
   "main": "src/index.js",

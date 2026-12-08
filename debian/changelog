@@ -1,3 +1,22 @@
+workbuddy-proxy (1.0.6) stable; urgency=medium
+
+  * A moment of network loss no longer ends a request. fetch reports a
+    transport failure as a bare TypeError("fetch failed") with no HTTP status,
+    which the fallback test read as a permanent fault: the caller was answered
+    HTTP 500 while healthy accounts sat unused. This is the "returned a server
+    error" that appeared after a while of working.
+  * A single transport loss is retried once where it happened; a second one
+    moves to the next account. Every account down now answers 503, not 500, so
+    a client retries instead of giving up.
+  * A connection that opens but never answers is given up after 25 seconds
+    (WB_FIRST_BYTE_MS) and handed to the next account, instead of stalling for
+    as long as the tunnel keeps the socket open.
+  * A caller's cancel no longer puts a healthy account on a 60-second
+    cooldown, and no longer writes a fake error into its record. Three of the
+    four accounts had been rested this way.
+  * The object form of tool_choice is translated, and the fields upstream
+    accepts but ignores are dropped; carried over from the 1.0.5 work.
+
 workbuddy-proxy (1.0.5) stable; urgency=medium
 
   * Accept the object form of tool_choice. WorkBuddy's parser types that field

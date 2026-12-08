@@ -15,6 +15,7 @@ import {
   setPrimary,
   apiKey,
   summary,
+  isTransportError,
 } from "./pool.js";
 import { fromTokens, saveStore, storeFile } from "./store.js";
 import {
@@ -114,10 +115,17 @@ function alive(res) {
 }
 
 function errorResponse(res, err) {
-  const status = err?.status || 500;
+  // A failure to reach the service is the service being unavailable, not this
+  // proxy being broken: 503 tells the client to try again, while 500 reads as
+  // a permanent fault and some clients give up without a retry.
+  let status = err?.status || 500;
+  if (!err?.status && isTransportError(err)) status = 503;
+  const message = isTransportError(err) && !err?.status
+    ? `WorkBuddy could not be reached: ${err?.message || err}`
+    : err?.message || String(err);
   sendJson(res, status, {
     error: {
-      message: err?.message || String(err),
+      message,
       type: status === 401 ? "authentication_error" : status >= 500 ? "server_error" : "invalid_request_error",
       code: err?.code || null,
     },
@@ -225,6 +233,9 @@ async function handleChat(req, res) {
     if (alive(res)) sendJson(res, 200, whole);
   } catch (e) {
     if (isDisconnect(e)) return; // the caller is gone; nothing to answer
+    // The caller cancelled: there is nobody left to read an error, and writing
+    // one only fails again on the closed socket.
+    if (e?.name === "AbortError" || stop.signal.aborted) return;
     if (res.headersSent) {
       if (alive(res)) res.write(`data: ${JSON.stringify({ error: { message: e.message } })}\n\n`);
       if (alive(res)) res.end();

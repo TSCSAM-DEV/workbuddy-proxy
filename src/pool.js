@@ -185,6 +185,34 @@ function cool(a, ms, error) {
   a.failures = (a.failures || 0) + 1;
 }
 
+// isTransportError answers whether a failure happened on the way to or from the
+// service rather than inside the answer: a refused or reset connection, a DNS
+// miss, a TLS fault, a connect or body timeout. `fetch` reports all of these as
+// a bare TypeError("fetch failed") and puts the detail under .cause, so both
+// levels are read. Such a failure says nothing about the account, which is why
+// it must fall through to the next candidate instead of ending the request.
+export function isTransportError(e) {
+  if (!e) return false;
+  // an abort from the caller is not the network's fault and is handled earlier
+  if (e.name === "AbortError") return false;
+  // our own first-byte deadline: the connection sat silent for the whole
+  // budget, so the account gets no second try here
+  if (e.name === "TimeoutError") return true;
+
+  const codes = new Set([
+    "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN",
+    "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "ECONNABORTED", "EPROTO",
+    "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+    "UND_ERR_SOCKET", "UND_ERR_CLOSED",
+  ]);
+  for (let cur = e, depth = 0; cur && depth < 5; cur = cur.cause, depth++) {
+    if (codes.has(cur.code)) return true;
+    if (/socket hang up|other side closed|network|connection|timed? ?out/i.test(cur.message || "")) return true;
+  }
+  return /fetch failed/i.test(e.message || "");
+}
+
 function ok(a) {
   a.failures = 0;
   a.cooldownUntil = 0;
@@ -285,66 +313,102 @@ export async function runWithFallback(fn, { onAttempt, model = "" } = {}) {
   }
 
   let lastErr = null;
-  for (const a of list) {
-    let release = () => {};
-    try {
-      release = await acquire(a);
-      onAttempt?.(a);
-      const result = await fn(a);
-      a.requests = (a.requests || 0) + 1;
-      a.lastUsedAt = Date.now();
-      ok(a);
-      persist();
-      return { result, account: a };
-    } catch (e) {
-      lastErr = e;
+  // A transport failure is retried once on the same account before the next
+  // candidate is used. A single lost packet — or a proxy in front of the
+  // service closing a pooled socket — is common and momentary; spending the
+  // whole account on it would end the request for no reason.
+  const retried = new Set();
 
-      // The model itself is unusable: trying every account would only produce
-      // the same answer, so this stops here.
-      if (isGoneError(e)) throw e;
-
-      // A model allowance that ran out. The account stays in service for every
-      // other model; only this bucket is marked, with the reset stamp.
-      if (isQuotaError(e)) {
-        if (model) noteQuotaError(a, model, e);
-        a.quotaHits = (a.quotaHits || 0) + 1;
+  next: for (const a of list) {
+    for (;;) {
+      let release = () => {};
+      try {
+        release = await acquire(a);
+        onAttempt?.(a);
+        const result = await fn(a);
+        a.requests = (a.requests || 0) + 1;
+        a.lastUsedAt = Date.now();
+        ok(a);
         persist();
-        continue;
-      }
+        return { result, account: a };
+      } catch (e) {
+        lastErr = e;
 
-      // The credit balance is empty. Zero-credit models still work, so this
-      // rests only the paid models of that account.
-      if (isCreditError(e)) {
-        noteCreditError(a, e);
-        a.quotaHits = (a.quotaHits || 0) + 1;
+        // The caller hung up, or its own deadline passed. That says nothing
+        // about the account, so it is not put on a cooldown: a closed tab must
+        // not take a healthy account out of service for a minute.
+        if (e?.name === "AbortError") throw e;
+
+        // The model itself is unusable: trying every account would only produce
+        // the same answer, so this stops here.
+        if (isGoneError(e)) throw e;
+
+        // A model allowance that ran out. The account stays in service for
+        // every other model; only this bucket is marked, with the reset stamp.
+        if (isQuotaError(e)) {
+          if (model) noteQuotaError(a, model, e);
+          a.quotaHits = (a.quotaHits || 0) + 1;
+          persist();
+          continue next;
+        }
+
+        // The credit balance is empty. Zero-credit models still work, so this
+        // rests only the paid models of that account.
+        if (isCreditError(e)) {
+          noteCreditError(a, e);
+          a.quotaHits = (a.quotaHits || 0) + 1;
+          persist();
+          continue next;
+        }
+
+        // A paywalled model for this account's user type.
+        if (isBlockedError(e)) {
+          if (model) noteBlocked(a, model, e);
+          persist();
+          continue next;
+        }
+
+        // A transport failure carries no status at all: `fetch` throws a bare
+        // TypeError("fetch failed") and keeps the real reason under .cause.
+        // Without this test a moment of network loss looked like a permanent
+        // fault, so the request was answered with HTTP 500 instead of moving on
+        // to the next account — and the client read that as "the provider
+        // returned a server error" for a machine that only needed another try.
+        const transportGone = isTransportError(e);
+        // A stall already spent the whole first-byte budget waiting, so it
+        // goes straight to the next account; a connection that failed fast is
+        // worth one more try where it happened.
+        const stalled = e?.name === "TimeoutError" || e?.status === 504;
+
+        // One loss is worth retrying where it happened; a second one on the
+        // same account is the account's problem, so the next one takes over.
+        if (transportGone && !stalled && !retried.has(a.id)) {
+          retried.add(a.id);
+          cool(a, 0, e?.message);
+          await sleep(350 + Math.floor(Math.random() * 450));
+          continue;
+        }
+
+        const retryable =
+          transportGone ||
+          e?.retryable === true ||
+          e?.status === 401 ||
+          e?.status === 403 ||
+          e?.status === 429 ||
+          e?.status >= 500 ||
+          /quota|credit|limit|exceed|exhaust/i.test(e?.message || "");
+
+        const authGone = e?.status === 401 || e?.status === 403;
+        if (authGone) a.needsLogin = true;
+        const ms = authGone ? COOLDOWN_AUTH_MS : e?.status === 429 ? COOLDOWN_BUSY_MS : COOLDOWN_TRANSIENT_MS;
+        cool(a, ms, e?.message);
         persist();
-        continue;
+
+        if (!retryable) throw e;
+        continue next;
+      } finally {
+        release();
       }
-
-      // A paywalled model for this account's user type.
-      if (isBlockedError(e)) {
-        if (model) noteBlocked(a, model, e);
-        persist();
-        continue;
-      }
-
-      const retryable =
-        e?.retryable === true ||
-        e?.status === 401 ||
-        e?.status === 403 ||
-        e?.status === 429 ||
-        e?.status >= 500 ||
-        /quota|credit|limit|exceed|exhaust/i.test(e?.message || "");
-
-      const authGone = e?.status === 401 || e?.status === 403;
-      if (authGone) a.needsLogin = true;
-      const ms = authGone ? COOLDOWN_AUTH_MS : e?.status === 429 ? COOLDOWN_BUSY_MS : COOLDOWN_TRANSIENT_MS;
-      cool(a, ms, e?.message);
-      persist();
-
-      if (!retryable) throw e;
-    } finally {
-      release();
     }
   }
   throw lastErr;

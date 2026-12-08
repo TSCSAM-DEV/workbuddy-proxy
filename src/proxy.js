@@ -356,6 +356,10 @@ const TWIN_ENABLED = process.env.WB_TWIN !== "0";
 // When every account is out for a model but capacity returns within this many
 // milliseconds, one request waits for it instead of failing.
 const WAIT_MAX_MS = Number(process.env.WB_WAIT_MAX ?? 15000);
+// How long an upstream connection may take to start answering. The service
+// normally opens in under a second; a socket that stays silent this long is
+// dead, and waiting longer only makes the caller watch a spinner.
+const FIRST_BYTE_MS = Number(process.env.WB_FIRST_BYTE_MS ?? 25000);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -503,15 +507,33 @@ export async function chatCompletion(rawBody, { signal } = {}) {
         const { result, account } = await runWithFallback(
           async (a) => {
             const ids = idsFor(attempt, `${a.uid ?? ""}|${a.enterpriseId ?? ""}`);
-            const res = await fetch(chatUrl(), {
-              method: "POST",
-              headers: chatHeaders(a, ids),
-              body: JSON.stringify(attempt),
-              // the caller's hang-up aborts this call; the timeout is the backstop
-              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20 * 60 * 1000)]) : AbortSignal.timeout(20 * 60 * 1000),
-            });
-            if (!res.ok) throw parseError(await res.text().catch(() => ""), res);
-            return { res, account: a };
+            // A connection that opens but never answers — a tunnel that
+            // silently dropped, a middlebox holding the socket — would
+            // otherwise sit until the 20-minute backstop, and the client would
+            // just watch nothing happen. The deadline below covers connect and
+            // headers only: it is cleared the moment the answer starts, so a
+            // long but healthy stream is never cut.
+            const first = new AbortController();
+            const stall = () => {
+              const why = new Error("upstream did not answer in time");
+              why.name = "TimeoutError";
+              first.abort(why);
+            };
+            const deadline = setTimeout(stall, FIRST_BYTE_MS);
+            const guard = signal ? AbortSignal.any([signal, first.signal]) : first.signal;
+            const total = AbortSignal.timeout(20 * 60 * 1000);
+            try {
+              const res = await fetch(chatUrl(), {
+                method: "POST",
+                headers: chatHeaders(a, ids),
+                body: JSON.stringify(attempt),
+                signal: AbortSignal.any([guard, total]),
+              });
+              if (!res.ok) throw parseError(await res.text().catch(() => ""), res);
+              return { res, account: a };
+            } finally {
+              clearTimeout(deadline);
+            }
           },
           { model },
         );
@@ -524,9 +546,16 @@ export async function chatCompletion(rawBody, { signal } = {}) {
         };
       } catch (e) {
         err = e;
-        // the caller hung up: stop the whole chain, no other account is worth
-        // spending on a request nobody is waiting for
+        // The caller hung up: stop the whole chain, no other account is worth
+        // spending on a request nobody is waiting for. This is checked first,
+        // because a client abort and our own stall deadline both surface here
+        // and only one of them means the request is still wanted.
         if (signal?.aborted) throw e;
+        // Our own first-byte deadline fired: the socket sat silent, so the
+        // next attempt belongs on the next candidate rather than back here.
+        if (e?.name === "TimeoutError") {
+          err = new WBError("WorkBuddy did not answer in time", 0, 504, true);
+        }
         // a missing model is the same answer on every account and every twin
         if (isGoneError(e)) throw e;
         // capacity returns soon: one bounded wait beats a 429 the client must

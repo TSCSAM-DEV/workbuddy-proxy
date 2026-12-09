@@ -1,3 +1,35 @@
+workbuddy-proxy (1.0.8) stable; urgency=medium
+
+  * A project-sized prompt without max_tokens can make the service spend many
+    minutes before refusing the turn. Measured on one 4.3 MB prompt: it answers
+    in 8 s with max_tokens 1000, and was still silent after 600 s without one.
+    The error text ("100001 tokens > 100000 maximum") misleadingly reads like
+    a 100k context window even though the model advertises a 1M window. The exact
+    default output reservation remains unverified.
+  * Before sending, the proxy fits an estimated prompt plus the model-specific
+    output reservation inside that model's reported context window. It loads
+    the signed-in plan's /v3/config on the first chat with a bounded wait, so
+    actual model limits—not a global guess—drive the decision. Requests that
+    fit, and short chats, remain unchanged.
+  * As a safety net, an actual code 11115 refusal is retried once with the
+    8192-token output cap proven to accept prompts of 978502 and 562515 tokens.
+    Other 400s, including invalid parameters, are still returned unchanged.
+    Disable the reservation and retry with WB_AUTO_OUTPUT=0; choose the retry
+    cap with WB_RESCUE_MAX_TOKENS.
+  * The chain ceiling is now a hard deadline. It used to keep starting
+    five-second attempts after its budget was spent (the minimum was applied
+    to a negative remainder), so an eight-minute ceiling could hold a caller
+    for far longer. Once the deadline is spent, no further attempt starts.
+  * Model configuration is fetched before a chat when its cache is empty or
+    stale, so the first large turn can use the plan's own input/output limits.
+    The config lookup is bounded to 30 seconds and does not add an unbounded
+    wait to the chat.
+  * Add automated checks for the proactive reservation, the 11115 classifier,
+    the one-retry budget, unchanged normal requests, the existing fallback
+    contract, and the hard chain deadline.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Wed, 09 Dec 2026 19:23:00 +0330
+
 workbuddy-proxy (1.0.7) stable; urgency=medium
 
   * A heavy project no longer takes the account pool down. A request the

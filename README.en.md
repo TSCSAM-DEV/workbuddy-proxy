@@ -38,7 +38,7 @@ whole thing is plain Node.js with the standard library.
 Debian and Ubuntu, one command:
 
 ```bash
-sudo apt install ./workbuddy-proxy_1.0.7_all.deb
+sudo apt install ./workbuddy-proxy_1.0.8_all.deb
 ```
 
 Any distribution, with the self-contained installer:
@@ -54,7 +54,7 @@ started, and the panel address is printed.
 
 ### Windows 10 and 11
 
-Unpack `workbuddy-proxy_1.0.7_windows.zip` and run:
+Unpack `workbuddy-proxy_1.0.8_windows.zip` and run:
 
 ```text
 install.cmd

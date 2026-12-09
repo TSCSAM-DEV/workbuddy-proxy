@@ -7,7 +7,7 @@
 روی اوبونتو و دبیان ساده‌ترین راه نصب بسته است.
 
 ```bash
-sudo apt install ./workbuddy-proxy_1.0.7_all.deb
+sudo apt install ./workbuddy-proxy_1.0.8_all.deb
 ```
 
 بسته پیش‌نیازها را خودش بررسی و در صورت نبود نصب می‌کند. پس از پایان، سرویس فعال و اجرا می‌شود و آدرس پنل نمایش داده می‌شود.
@@ -165,7 +165,7 @@ sudo ./install.sh --uninstall --keep-tokens
 فایل زیر را دانلود و از حالت فشرده خارج کنید.
 
 ```text
-workbuddy-proxy_1.0.7_windows.zip
+workbuddy-proxy_1.0.8_windows.zip
 ```
 
 ## ویندوز - دو - نصب
@@ -246,5 +246,5 @@ install.cmd -Uninstall -KeepData
 بسته در مسیر زیر ساخته می‌شود.
 
 ```text
-dist/workbuddy-proxy_1.0.7_all.deb
+dist/workbuddy-proxy_1.0.8_all.deb
 ```

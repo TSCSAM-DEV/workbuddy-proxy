@@ -172,5 +172,57 @@ if [ "${1:-}" = "--test" ]; then
   fi
   rm -rf "$FBTMP"
 
+  # The proactive output reservation: a prompt whose sum with the service's
+  # implied output reservation would cross the 1M window must get a fitting cap
+  # before it is sent, or it can hang for minutes before being refused.
+  echo
+  echo "==> checking the output reservation"
+  OCTMP="$(mktemp -d)"
+  if HOME="$OCTMP" node "$HERE/test/output-cap.mjs" >"$OCTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$OCTMP/out.log"
+  else
+    sed 's/^/  /' "$OCTMP/out.log"
+    echo "  the output reservation FAILED"; rm -rf "$OCTMP"; exit 1
+  fi
+  rm -rf "$OCTMP"
+
+  # The prompt-length recovery contract: preserve successful requests exactly,
+  # and retry only when WorkBuddy returns code 11115.
+  echo
+  echo "==> checking the prompt-length recovery"
+  LBTMP="$(mktemp -d)"
+  if HOME="$LBTMP" node "$HERE/test/limits.mjs" >"$LBTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$LBTMP/out.log"
+  else
+    sed 's/^/  /' "$LBTMP/out.log"
+    echo "  the prompt-length recovery FAILED"; rm -rf "$LBTMP"; exit 1
+  fi
+  rm -rf "$LBTMP"
+
+  # Exercise chatCompletion itself with a stub upstream: 11115 gets exactly one
+  # retry, other 400s do not, and neither request affects account cooldowns.
+  echo
+  echo "==> checking the prompt-length retry path"
+  RBTMP="$(mktemp -d)"
+  if HOME="$RBTMP" node "$HERE/test/rescue.mjs" >"$RBTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$RBTMP/out.log"
+  else
+    sed 's/^/  /' "$RBTMP/out.log"
+    echo "  the prompt-length retry FAILED"; rm -rf "$RBTMP"; exit 1
+  fi
+  rm -rf "$RBTMP"
+
+  # The global chain timeout must stop all new attempts once its budget is spent.
+  echo
+  echo "==> checking the chain deadline"
+  CDTMP="$(mktemp -d)"
+  if HOME="$CDTMP" node "$HERE/test/chain.mjs" >"$CDTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$CDTMP/out.log"
+  else
+    sed 's/^/  /' "$CDTMP/out.log"
+    echo "  the chain deadline FAILED"; rm -rf "$CDTMP"; exit 1
+  fi
+  rm -rf "$CDTMP"
+
   echo "  all checks passed"
 fi

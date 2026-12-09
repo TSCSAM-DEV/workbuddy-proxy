@@ -28,6 +28,87 @@ const hex = (n = 16) => randomBytes(n).toString("hex");
 // open with a user message get this one prepended.
 const DEFAULT_SYSTEM = "You are a helpful assistant.";
 
+// WorkBuddy advertises a 1M context window, but error 11115's message
+// "100001 tokens > 100000 maximum" has an unrelated, misleading threshold.
+// Live probes found the same 4.3 MB payload can pass at 978 502 actual tokens
+// when max_tokens is 1000, while a multi-message history can fail even at 1000
+// yet pass at 8192 depending on message boundaries and repeated text. There is
+// no safe token estimate based on character count alone.
+//
+// Keep a model-limit-based cap for requests whose estimated prompt + output
+// would exceed that model's advertised context, then use one evidence-based
+// retry at 8192 only after an actual 11115. All other requests and errors are
+// unchanged; 11115 does not cool accounts. Disable this behavior with
+// WB_AUTO_OUTPUT=0, or set a different retry cap with WB_RESCUE_MAX_TOKENS.
+const AUTO_OUTPUT = process.env.WB_AUTO_OUTPUT !== "0";
+const RESCUE_MAX_TOKENS = Number(process.env.WB_RESCUE_MAX_TOKENS ?? 8192);
+const OUTPUT_MARGIN = 4096;
+const MIN_OUT_TOKENS = 512;
+const BYTES_PER_TOKEN = 4.4;
+const MODELS_READY_MS = Number(process.env.WB_MODELS_READY_MS ?? 30000);
+
+// countPromptTokens returns a byte-based proxy for prompt size, not a tokenizer.
+// It is used only for a conservative output cap on a single large message.
+export function countPromptTokens(body) {
+  let bytes = 0;
+  for (const m of Array.isArray(body?.messages) ? body.messages : []) {
+    const content = typeof m?.content === "string" ? m.content : textOf(m?.content);
+    bytes += Buffer.byteLength(JSON.stringify({ ...m, content }));
+  }
+  if (Array.isArray(body?.tools)) bytes += Buffer.byteLength(JSON.stringify(body.tools));
+  return Math.ceil(bytes / BYTES_PER_TOKEN);
+}
+
+function modelLimits(model) {
+  const live = modelsCache?.models?.find((m) => m.id === model);
+  if (live && Number(live.context) > 0) {
+    return { context: Number(live.context), output: Number(live.output) || 0 };
+  }
+  const fallback = FALLBACK_MODELS.find(([id]) => id === model);
+  return fallback ? { context: fallback[2], output: fallback[3] } : null;
+}
+
+// fitOutput preserves every request that fits the reported model limits. For a
+// large prompt that would overflow, it reduces only the output reservation. The
+// estimate is based on the live observed bytes/token ratio; if a multi-message
+// prompt tokenizes differently, the 11115 one-retry path below remains the
+// fallback instead of applying a speculative fixed 100k limit.
+function fitOutput(b) {
+  if (!AUTO_OUTPUT) return;
+  const limits = modelLimits(b.model);
+  if (!limits?.context) return;
+  const prompt = countPromptTokens(b);
+  if (!prompt) return;
+
+  const asked = Number(b.max_tokens);
+  const reserve = Number.isFinite(asked) && asked > 0 ? asked : 0;
+  const outputLimit = Number(limits.output) || 0;
+  const requestedOutput = reserve || outputLimit;
+  if (!reserve && !outputLimit) return;
+  if (requestedOutput > 0 && prompt + requestedOutput <= limits.context - OUTPUT_MARGIN) return;
+
+  const room = limits.context - prompt - OUTPUT_MARGIN;
+  if (room < MIN_OUT_TOKENS) return;
+  b.max_tokens = room;
+}
+
+// tooLongRescue returns a copy with the smallest output cap proven to rescue a
+// refused large prompt. A caller who already asked for that amount or less has
+// no cap to reduce, so retrying cannot help.
+export function tooLongRescue(body) {
+  if (!AUTO_OUTPUT) return null;
+  const asked = Number(body?.max_tokens);
+  if (Number.isFinite(asked) && asked > 0 && asked <= RESCUE_MAX_TOKENS) return null;
+  return { ...body, max_tokens: RESCUE_MAX_TOKENS };
+}
+
+// isTooLongError identifies WorkBuddy's prompt-plus-output length refusal.
+export function isTooLongError(e) {
+  if (!e || Number(e.status) !== 400) return false;
+  if (Number(e.code) === 11115) return true;
+  return /prompt is too long/i.test(String(e.message || ""));
+}
+
 // ---------------------------------------------------------------------------
 // headers
 // ---------------------------------------------------------------------------
@@ -172,6 +253,8 @@ function toolChoiceOf(b) {
   }
 }
 
+// countPromptTokens is defined with the output-budget guard above normalizeBody.
+
 // normalizeBody rewrites a request into the shape WorkBuddy accepts, without
 // changing what the caller asked for. Everything the upstream does not
 // understand is dropped here rather than being sent and rejected.
@@ -218,6 +301,8 @@ export function normalizeBody(body) {
   // streamed; the proxy decides whether to hand the stream to the caller.
   b.stream = true;
   if (b.stream_options === undefined) b.stream_options = { include_usage: true };
+
+  fitOutput(b);
   return b;
 }
 
@@ -485,6 +570,24 @@ function chainFor(requested) {
 // and then the site's free/paid twin are offered, because each of them draws on
 // a separate allowance.
 export async function chatCompletion(rawBody, { signal } = {}) {
+  // Model input/output limits come from the signed-in plan's /v3/config.
+  // Load them before normalization so a large first request can be budgeted
+  // without waiting for the user to visit the models page first. Config is
+  // best-effort and must not hold a chat longer than its own bounded budget.
+  if (!modelsCache.models || Date.now() - modelsCache.at >= 5 * 60 * 1000) {
+    let modelTimer;
+    try {
+      await Promise.race([
+        listModels(),
+        new Promise((resolve) => {
+          modelTimer = setTimeout(resolve, MODELS_READY_MS);
+          modelTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(modelTimer);
+    }
+  }
   const body = normalizeBody(rawBody);
   if (!body.model) throw new WBError("model is required", 0, 400);
   if (!Array.isArray(body.messages) || !body.messages.length) throw new WBError("messages is required", 0, 400);
@@ -496,10 +599,19 @@ export async function chatCompletion(rawBody, { signal } = {}) {
   // cannot be served would walk every account of every model and hold the
   // caller for the sum of all of them.
   const chainDeadline = Date.now() + CHAIN_MAX_MS;
-  const budgetFor = (b) => Math.max(5000, Math.min(firstByteBudget(b), chainDeadline - Date.now()));
+  // 0 means the chain is out of time and no attempt may start. The floor of
+  // five seconds is only for an attempt that still has time left: applying it
+  // past the deadline let the chain keep starting attempts indefinitely, which
+  // is how a 10-minute silence was possible with an 8-minute ceiling.
+  const budgetFor = (b) => {
+    const left = chainDeadline - Date.now();
+    if (left <= 0) return 0;
+    return Math.min(firstByteBudget(b), left);
+  };
 
   let lastErr = null;
   let waitUntil = 0;
+  let rescuedPrompt = false;
 
   for (const model of chain) {
     const last = model === chain[chain.length - 1];
@@ -510,11 +622,10 @@ export async function chatCompletion(rawBody, { signal } = {}) {
     // a fresh answer is better than an invented one.
     if (!last && outFor(model).all) continue;
 
-    const attempt = model === requested ? body : { ...body, model };
+    let attempt = model === requested ? body : { ...body, model };
     let err = null;
     let waited = false;
-
-    for (let round = 0; round < 2; round++) {
+    for (let round = 0; round < 3; round++) {
       // On the last model there is nothing else to try. When the ledger says
       // every account is out but the first allowance returns within the wait
       // budget, sleeping is cheaper than handing the client a 429 it has to
@@ -526,6 +637,12 @@ export async function chatCompletion(rawBody, { signal } = {}) {
           waited = true;
           await sleep(late + 250);
         }
+      }
+
+      // The chain has a hard ceiling. Once it is spent, no further attempt may
+      // start: the caller must get an answer, even when that answer is "no".
+      if (budgetFor(attempt) === 0) {
+        throw new WBError("WorkBuddy did not answer in time", 0, 504, true);
       }
 
       try {
@@ -571,6 +688,19 @@ export async function chatCompletion(rawBody, { signal } = {}) {
         };
       } catch (e) {
         err = e;
+        // One code 11115 retry can recover a prompt whose output reservation
+        // caused the overflow. It repeats on the same model/account chain with
+        // an explicit cap; the permanent-request branch in pool.js ensures the
+        // refused first attempt did not cool or advance any healthy account.
+        if (!rescuedPrompt && isTooLongError(e)) {
+          const smaller = tooLongRescue(attempt);
+          if (smaller) {
+            rescuedPrompt = true;
+            attempt = smaller;
+            round -= 1;
+            continue;
+          }
+        }
         // The caller hung up: stop the whole chain, no other account is worth
         // spending on a request nobody is waiting for. This is checked first,
         // because a client abort and our own stall deadline both surface here

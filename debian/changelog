@@ -1,3 +1,28 @@
+workbuddy-proxy (1.0.7) stable; urgency=medium
+
+  * A heavy project no longer takes the account pool down. A request the
+    service refuses on its own terms — a prompt over the token limit (11115),
+    parameters it will not parse (11133), a body it considers too large — was
+    treated as an account failure: the proxy moved to the next account, failed
+    there too, and rested all four for a minute each. One oversized turn could
+    therefore leave every account resting and unable to serve anything, which
+    is why a one-line chat worked and a big project did not. Such an answer is
+    now recognised as being about the request, not the account: it is returned
+    to the caller at once and no account is touched.
+  * The first-byte deadline grows with the prompt instead of being a flat 25
+    seconds. Reading and prefilling a project-sized context legitimately takes
+    minutes, so the old number mistook slow reading for a dead socket. The
+    budget is 30 s plus one second per 4 KB of prompt, capped at 180 s
+    (WB_FIRST_BYTE_MS, WB_FIRST_BYTE_MAX_MS).
+  * A stall no longer rests the account it happened on. The request moves to
+    the next candidate with a fresh socket, but the account stays in service.
+  * The whole chain of models and accounts shares an 8-minute ceiling
+    (WB_CHAIN_MAX_MS), so a request that cannot be served fails in bounded
+    time instead of spending a full budget on every combination.
+  * The fallback contract now covers all of it: an oversized prompt stops the
+    chain without resting accounts, a quota 429 still falls through, and a
+    stall advances without a cooldown.
+
 workbuddy-proxy (1.0.6) stable; urgency=medium
 
   * A moment of network loss no longer ends a request. fetch reports a

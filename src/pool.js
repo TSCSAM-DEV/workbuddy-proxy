@@ -213,6 +213,22 @@ export function isTransportError(e) {
   return /fetch failed/i.test(e.message || "");
 }
 
+// isPermanentRequestError answers whether the service rejected the request
+// itself rather than failing to serve it: a prompt over the token limit
+// (11115), parameters the parser refuses (11133), a body that is too large. No
+// account and no twin model can make such a request succeed, so it must not be
+// retried anywhere — and, just as important, it must not rest the account that
+// reported it. A healthy account was being cooled for a minute every time a
+// client sent one oversized turn, which is how a heavy project left every
+// account resting and unable to serve anything.
+export function isPermanentRequestError(e) {
+  if (!e || !e.status) return false;
+  if (e.status < 400 || e.status >= 500) return false;
+  // these three say something about the account, not about the request
+  if (e.status === 401 || e.status === 403 || e.status === 429) return false;
+  return true;
+}
+
 function ok(a) {
   a.failures = 0;
   a.cooldownUntil = 0;
@@ -345,6 +361,8 @@ export async function runWithFallback(fn, { onAttempt, model = "" } = {}) {
 
         // A model allowance that ran out. The account stays in service for
         // every other model; only this bucket is marked, with the reset stamp.
+        // These are checked before the permanent-request test because they are
+        // 429s that do say something about this account.
         if (isQuotaError(e)) {
           if (model) noteQuotaError(a, model, e);
           a.quotaHits = (a.quotaHits || 0) + 1;
@@ -368,6 +386,13 @@ export async function runWithFallback(fn, { onAttempt, model = "" } = {}) {
           continue next;
         }
 
+        // The request itself was refused — too many tokens, bad parameters, a
+        // body over the limit. Every account and every twin would answer the
+        // same way, so the chain stops here and, crucially, the account is not
+        // rested: the fault is in the request, not in the account. One
+        // oversized turn used to cool all four accounts for a minute each.
+        if (isPermanentRequestError(e)) throw e;
+
         // A transport failure carries no status at all: `fetch` throws a bare
         // TypeError("fetch failed") and keeps the real reason under .cause.
         // Without this test a moment of network loss looked like a permanent
@@ -375,9 +400,13 @@ export async function runWithFallback(fn, { onAttempt, model = "" } = {}) {
         // to the next account — and the client read that as "the provider
         // returned a server error" for a machine that only needed another try.
         const transportGone = isTransportError(e);
-        // A stall already spent the whole first-byte budget waiting, so it
-        // goes straight to the next account; a connection that failed fast is
-        // worth one more try where it happened.
+        // Our own first-byte deadline fired. The account is not at fault: a
+        // project-sized prompt is read and prefilled before the service says
+        // anything, and a socket that stayed silent that long is either a dead
+        // pooled connection or a request that needs a fresh one. It is not a
+        // reason to rest the account — resting every account on one heavy
+        // request is exactly what made a big project unusable — so the failure
+        // is recorded and the next candidate gets a fresh socket.
         const stalled = e?.name === "TimeoutError" || e?.status === 504;
 
         // One loss is worth retrying where it happened; a second one on the
@@ -387,6 +416,15 @@ export async function runWithFallback(fn, { onAttempt, model = "" } = {}) {
           cool(a, 0, e?.message);
           await sleep(350 + Math.floor(Math.random() * 450));
           continue;
+        }
+
+        if (stalled) {
+          // no cooldown: the next request on this account is as likely to work
+          // as on any other, and a heavy prompt should not take the pool down
+          a.lastError = String(e?.message || "").slice(0, 300);
+          a.lastErrorAt = Date.now();
+          persist();
+          continue next;
         }
 
         const retryable =

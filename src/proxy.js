@@ -356,10 +356,29 @@ const TWIN_ENABLED = process.env.WB_TWIN !== "0";
 // When every account is out for a model but capacity returns within this many
 // milliseconds, one request waits for it instead of failing.
 const WAIT_MAX_MS = Number(process.env.WB_WAIT_MAX ?? 15000);
-// How long an upstream connection may take to start answering. The service
-// normally opens in under a second; a socket that stays silent this long is
-// dead, and waiting longer only makes the caller watch a spinner.
-const FIRST_BYTE_MS = Number(process.env.WB_FIRST_BYTE_MS ?? 25000);
+// How long an upstream connection may stay silent before the first byte of the
+// answer. This is not a network timeout: a project-sized prompt has to be read
+// and prefilled before the service emits anything, and that legitimately takes
+// minutes. A flat short budget mistook slow reading for a dead socket, and on a
+// heavy request it killed the attempt, moved to the next account, killed that
+// one too, and rested the whole pool — which is why a big project could not get
+// an answer while a one-line chat worked.
+const FIRST_BYTE_MIN_MS = Number(process.env.WB_FIRST_BYTE_MS ?? 30000);
+const FIRST_BYTE_MAX_MS = Number(process.env.WB_FIRST_BYTE_MAX_MS ?? 180000);
+
+// The service spends roughly a second of prefill per few kilobytes of prompt, so
+// the budget grows with the work the request actually contains: a short chat
+// waits half a minute, a project context waits minutes. The cap keeps a truly
+// dead socket from holding the caller forever.
+function firstByteBudget(body) {
+  const size = Buffer.byteLength(JSON.stringify(body?.messages ?? ""));
+  return Math.min(FIRST_BYTE_MAX_MS, FIRST_BYTE_MIN_MS + Math.round(size / 4096) * 1000);
+}
+
+// The whole chain — every model, every account — shares one ceiling, so a
+// request that cannot be served fails in bounded time instead of spending a full
+// budget on each of a dozen combinations.
+const CHAIN_MAX_MS = Number(process.env.WB_CHAIN_MAX_MS ?? 8 * 60 * 1000);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -472,6 +491,12 @@ export async function chatCompletion(rawBody, { signal } = {}) {
 
   const requested = body.model;
   const chain = chainFor(requested);
+  // Every attempt in the chain draws from this one budget. A stall spends a
+  // whole first-byte budget on one account, so without a ceiling a prompt that
+  // cannot be served would walk every account of every model and hold the
+  // caller for the sum of all of them.
+  const chainDeadline = Date.now() + CHAIN_MAX_MS;
+  const budgetFor = (b) => Math.max(5000, Math.min(firstByteBudget(b), chainDeadline - Date.now()));
 
   let lastErr = null;
   let waitUntil = 0;
@@ -519,7 +544,7 @@ export async function chatCompletion(rawBody, { signal } = {}) {
               why.name = "TimeoutError";
               first.abort(why);
             };
-            const deadline = setTimeout(stall, FIRST_BYTE_MS);
+            const deadline = setTimeout(stall, budgetFor(attempt));
             const guard = signal ? AbortSignal.any([signal, first.signal]) : first.signal;
             const total = AbortSignal.timeout(20 * 60 * 1000);
             try {

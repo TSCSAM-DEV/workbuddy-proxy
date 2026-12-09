@@ -124,6 +124,79 @@ function check(name, ok, detail) {
   check("a 400 is not retried everywhere", threw !== null && tried.length === 1, tried.join(" -> "));
 }
 
+// 5b. a refused request does not rest the account that reported it. An
+// oversized prompt is the case that used to take the whole pool down: four
+// accounts each cooled for a minute by one turn no account could serve.
+{
+  freshStore();
+  const { runWithFallback } = await load();
+  const tried = [];
+  let threw = null;
+  try {
+    await runWithFallback(async (a) => {
+      tried.push(a.label);
+      const e = new Error("prompt is too long: 100001 tokens > 100000 maximum");
+      e.status = 400;
+      e.code = 11115;
+      throw e;
+    });
+  } catch (e) {
+    threw = e;
+  }
+  const { readFileSync } = await import("node:fs");
+  const store = JSON.parse(readFileSync(storePath, "utf8"));
+  const cooled = store.accounts.filter((a) => (a.cooldownUntil || 0) > Date.now());
+  check(
+    "an oversized prompt stops the chain without resting accounts",
+    threw !== null && tried.length === 1 && cooled.length === 0,
+    `tried ${tried.length}, cooled ${cooled.length}`,
+  );
+}
+
+// 5c. a quota 429 still advances to the next account; it says something about
+// the account and is not a permanent request error.
+{
+  freshStore();
+  const { runWithFallback } = await load();
+  const tried = [];
+  const { result } = await runWithFallback(
+    async (a) => {
+      tried.push(a.label);
+      if (a.label === "first") {
+        const e = new Error("allowance exhausted");
+        e.status = 429;
+        e.code = 6004;
+        throw e;
+      }
+      return a.label;
+    },
+    { model: "deepseek-v4.1-flash" },
+  );
+  check("a quota 429 falls through to the next account", result === "second", tried.join(" -> "));
+}
+
+// 5d. a stall does not rest the account: a heavy prompt that outlived one
+// budget must not cool the account it happened on.
+{
+  freshStore();
+  const { runWithFallback } = await load();
+  const tried = [];
+  const { result } = await runWithFallback(async (a) => {
+    tried.push(a.label);
+    if (a.label === "first") {
+      const e = new Error("upstream did not answer in time");
+      e.name = "TimeoutError";
+      throw e;
+    }
+    return a.label;
+  });
+  const { readFileSync } = await import("node:fs");
+  const store = JSON.parse(readFileSync(storePath, "utf8"));
+  const first = store.accounts.find((a) => a.label === "first");
+  const cooled = (first.cooldownUntil || 0) > Date.now();
+  check("a stall falls through without resting the account", result === "second" && !cooled, tried.join(" -> "));
+}
+
 // 6. the caller's cancel does not rest the account
 {
   freshStore();

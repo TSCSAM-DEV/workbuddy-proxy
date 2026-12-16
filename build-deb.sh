@@ -250,5 +250,18 @@ if [ "${1:-}" = "--test" ]; then
   fi
   rm -rf "$SSTMP"
 
+  # The harness-agnostic core: input normalisation, the Anthropic Messages
+  # adapter and the reasoning format switch.
+  echo
+  echo "==> checking the harness core"
+  HCTMP="$(mktemp -d)"
+  if HOME="$HCTMP" node "$HERE/test/harness-core.mjs" >"$HCTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$HCTMP/out.log"
+  else
+    sed 's/^/  /' "$HCTMP/out.log"
+    echo "  the harness core FAILED"; rm -rf "$HCTMP"; exit 1
+  fi
+  rm -rf "$HCTMP"
+
   echo "  all checks passed"
 fi

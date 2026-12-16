@@ -260,20 +260,43 @@ function toolChoiceOf(b) {
 // normalizeBody rewrites a request into the shape WorkBuddy accepts, without
 // changing what the caller asked for. Everything the upstream does not
 // understand is dropped here rather than being sent and rejected.
+// Fields the proxy understands or forwards. Anything else a harness adds
+// (store, metadata, parallel_tool_calls, reasoning_effort, stream_options, …)
+// is dropped here instead of being sent upstream where a strict parser could
+// refuse the whole request with 400.
+const KNOWN_FIELDS = new Set([
+  "model", "messages", "tools", "tool_choice", "max_tokens", "temperature",
+  "top_p", "stop", "stream", "stream_options", "presence_penalty",
+  "frequency_penalty", "seed", "response_format", "user", "conversation_id",
+  "metadata", "functions", "function_call", "max_completion_tokens",
+  "max_output_tokens", "reasoning_effort", "n", "logprobs", "top_logprobs",
+]);
+
 export function normalizeBody(body) {
-  const b = { ...body };
+  const b = {};
+  for (const k of Object.keys(body ?? {})) {
+    if (KNOWN_FIELDS.has(k)) b[k] = body[k];
+  }
   if (b.max_completion_tokens !== undefined) {
     if (b.max_tokens === undefined) b.max_tokens = b.max_completion_tokens;
     delete b.max_completion_tokens;
   }
+  // Some harnesses send the budget under the Responses API name.
+  if (b.max_output_tokens !== undefined) {
+    if (b.max_tokens === undefined) b.max_tokens = b.max_output_tokens;
+    delete b.max_output_tokens;
+  }
+  // reasoning_effort is an OpenAI reasoning knob; the model list already knows
+  // which models think, so the value is dropped rather than sent and refused.
+  if (b.reasoning_effort !== undefined) delete b.reasoning_effort;
+
   if (Array.isArray(b.messages)) {
-    b.messages = b.messages.map((m) => {
+    const mapped = b.messages.map((m) => {
       let msg = m;
       if (msg?.role === "developer") msg = { ...msg, role: "system" };
-      if (msg?.role === "tool") {
-        msg = { ...msg, content: typeof msg.content === "string" ? msg.content : textOf(msg.content) };
-      }
-      if (msg?.role === "system" && typeof msg.content !== "string") {
+      // Every role's content is flattened to a string: WorkBuddy's parser
+      // expects text, and a harness may send the array form on any role.
+      if (msg && msg.content !== undefined && typeof msg.content !== "string") {
         msg = { ...msg, content: textOf(msg.content) };
       }
       // a tool result must carry the id of the call it answers
@@ -282,6 +305,29 @@ export function normalizeBody(body) {
       }
       return msg;
     });
+
+    // Consecutive messages of the same role are merged: some upstream parsers
+    // expect strictly alternating turns, and merging changes nothing the model
+    // sees. Tool messages keep their own identity and are never merged.
+    const merged = [];
+    for (const msg of mapped) {
+      const prev = merged[merged.length - 1];
+      if (
+        prev &&
+        prev.role === msg.role &&
+        msg.role !== "tool" &&
+        typeof prev.content === "string" &&
+        typeof msg.content === "string" &&
+        !msg.tool_calls &&
+        !prev.tool_calls
+      ) {
+        merged[merged.length - 1] = { ...prev, content: prev.content ? prev.content + "\n\n" + msg.content : msg.content };
+        continue;
+      }
+      merged.push(msg);
+    }
+    b.messages = merged;
+
     // WorkBuddy refuses a conversation whose first message is not a system
     // prompt (code 11128), so lead with one when the client did not.
     if (b.messages[0]?.role !== "system") {
@@ -306,6 +352,18 @@ export function normalizeBody(body) {
 
   fitOutput(b);
   return b;
+}
+
+// reasoningFormat reads the requested reasoning shape: the REASONING_FORMAT
+// environment variable (field | tag, default field) and a per-request
+// ":think-tag" model suffix, which wins when present. A suffix is stripped
+// before the model id reaches upstream.
+export function reasoningFormat(model = "", env = process.env) {
+  const suffix = String(model).endsWith(":think-tag");
+  const id = suffix ? String(model).slice(0, -":think-tag".length) : String(model);
+  const envFmt = String(env.REASONING_FORMAT || "field").toLowerCase();
+  const format = suffix || envFmt === "tag" ? "tag" : "field";
+  return { model: id, format };
 }
 
 // ---------------------------------------------------------------------------
@@ -515,7 +573,7 @@ function parseError(text, res) {
 // also rebuilt by the converter in sse.js, so the client receives clean chunks:
 // one block per output kind, a constant id and model, no empty placeholders,
 // tool arguments in order, and exactly one finish and one [DONE].
-function recordUsage(upstream, account, model) {
+function recordUsage(upstream, account, model, { reasoningFormat = "field" } = {}) {
   if (!upstream.body) return upstream;
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
@@ -542,6 +600,7 @@ function recordUsage(upstream, account, model) {
 
   const conv = createSseConverter({
     model,
+    reasoningFormat,
     emit: (text) => {
       if (!ctrl || cancelled) return;
       try {
@@ -639,7 +698,9 @@ export async function chatCompletion(rawBody, { signal } = {}) {
       clearTimeout(modelTimer);
     }
   }
-  const body = normalizeBody(rawBody);
+  const fmt = reasoningFormat(rawBody?.model ?? "");
+  const raw = fmt.model !== rawBody?.model ? { ...rawBody, model: fmt.model } : rawBody;
+  const body = normalizeBody(raw);
   if (!body.model) throw new WBError("model is required", 0, 400);
   if (!Array.isArray(body.messages) || !body.messages.length) throw new WBError("messages is required", 0, 400);
 
@@ -751,10 +812,11 @@ export async function chatCompletion(rawBody, { signal } = {}) {
           { model, signal },
         );
         return {
-          res: recordUsage(result.res, result.account, model),
+          res: recordUsage(result.res, result.account, model, { reasoningFormat: fmt.format }),
           body: attempt,
           model,
           requested,
+          reasoningFormat: fmt.format,
           account: result.account,
         };
       } catch (e) {

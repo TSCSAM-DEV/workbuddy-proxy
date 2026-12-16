@@ -1,4 +1,9 @@
-// src/ui.js — the server-rendered pages: dashboard, model list, accounts.
+// src/ui.js — the server-rendered panel: overview, accounts, models, connect.
+//
+// Light theme is the default; a small switch in the header toggles dark mode
+// and the choice is remembered in localStorage. The four tabs are Overview,
+// Accounts, Models and Connect; About opens as a modal from the version chip
+// in the header, and the old /capacity and /about paths still resolve.
 
 import { summary, apiKey, orderedAccounts, accounts } from "./pool.js";
 import { modelReport, fallbackChain, isFreeModel } from "./quota.js";
@@ -6,7 +11,7 @@ import { creditInfo, poolCredits } from "./credits.js";
 import { storeFile } from "./store.js";
 
 // shown on the About page and in the startup banner
-export const APP_VERSION = "1.0.10";
+export const APP_VERSION = "1.0.11";
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -35,98 +40,193 @@ function fmtLeft(ms) {
   return `${mins} min`;
 }
 
-const CSS = `
-:root{color-scheme:dark light;--bg:#0d1117;--card:#161b22;--line:#30363d;--fg:#e6edf3;--dim:#8b949e;--accent:#2f81f7;--ok:#3fb950;--bad:#f85149;--warn:#d29922}
-@media (prefers-color-scheme:light){:root{--bg:#ffffff;--card:#f6f8fa;--line:#d0d7de;--fg:#1f2328;--dim:#656d76;--accent:#0969da;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Ubuntu,sans-serif}
-.wrap{max-width:1040px;margin:0 auto;padding:0 24px 72px}
-header{border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:10}
-header .wrap{padding:0 24px}
-nav{display:flex;align-items:center;gap:4px;height:58px}
-nav .brand{font-weight:700;margin-right:20px;letter-spacing:.01em}
-nav a{color:var(--dim);text-decoration:none;padding:7px 12px;border-radius:7px;font-size:14px}
-nav a:hover{background:rgba(128,128,128,.16);color:var(--fg)}
-nav a.on{color:var(--fg);background:rgba(128,128,128,.18);font-weight:600}
-h1{font-size:26px;margin:34px 0 6px;letter-spacing:-.01em}
-h2{font-size:17px;margin:32px 0 12px;letter-spacing:-.01em}
-p.sub{color:var(--dim);margin:0 0 26px;font-size:14px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px 22px;margin-bottom:16px}
-.kv{display:grid;grid-template-columns:180px 1fr;gap:9px 18px;font-size:14px}
-.kv .k{color:var(--dim)}
-.kv code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:rgba(128,128,128,.14);padding:2px 7px;border-radius:5px;word-break:break-all}
-table{width:100%;border-collapse:collapse;font-size:14px}
-th{text-align:left;color:var(--dim);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.05em;padding:0 12px 10px;border-bottom:1px solid var(--line)}
-td{padding:11px 12px;border-bottom:1px solid var(--line);vertical-align:middle}
-tr:last-child td{border-bottom:0}
-tbody tr:hover{background:rgba(128,128,128,.07)}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
-.pill{display:inline-block;padding:2px 9px;border-radius:20px;font-size:11.5px;font-weight:600;letter-spacing:.02em}
-.pill.ok{background:rgba(63,185,80,.17);color:var(--ok)}
-.pill.bad{background:rgba(248,81,73,.17);color:var(--bad)}
-.pill.warn{background:rgba(210,153,34,.2);color:var(--warn)}
-.pill.dim{background:rgba(128,128,128,.18);color:var(--dim)}
-.bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-button,.btn{background:var(--accent);color:#fff;border:0;padding:9px 15px;border-radius:8px;font-size:13.5px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block;font-family:inherit}
-button:hover,.btn:hover{filter:brightness(1.1)}
-button.ghost,.btn.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
-button.ghost:hover{background:rgba(128,128,128,.14)}
-button.danger{background:transparent;color:var(--bad);border:1px solid rgba(248,81,73,.4)}
-button.danger:hover{background:rgba(248,81,73,.12)}
-button.sm{padding:5px 10px;font-size:12.5px}
-pre{background:rgba(128,128,128,.12);padding:15px 17px;border-radius:10px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.6;margin:0;border:1px solid var(--line)}
-code.inl{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:rgba(128,128,128,.14);padding:2px 6px;border-radius:5px}
-.tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:4px;background:rgba(128,128,128,.18);color:var(--dim);margin-left:6px}
-.tag.free{background:rgba(63,185,80,.16);color:var(--ok)}
-.tag.primary{background:rgba(47,129,247,.18);color:var(--accent)}
-.spin{display:inline-block;width:13px;height:13px;border:2px solid rgba(128,128,128,.35);border-top-color:var(--accent);border-radius:50%;animation:s .8s linear infinite;vertical-align:-2px}
-@keyframes s{to{transform:rotate(360deg)}}
-.note{color:var(--dim);font-size:13px;margin-top:10px}
-.copy{cursor:pointer;user-select:all}
-.empty{color:var(--dim);text-align:center;padding:44px 0;font-size:14px}
-.linkcard{padding:6px}
-.linkrow{display:flex;align-items:center;gap:14px;padding:14px 16px;border-bottom:1px solid var(--line);text-decoration:none;color:var(--fg)}
-.linkrow:last-child{border-bottom:0}
-.linkrow:hover{background:rgba(128,128,128,.08)}
-.linkicon{flex:0 0 36px;width:36px;height:36px;border-radius:50%;display:flex;align-items:center;justify-content:center}
-.linktext{flex:1;min-width:0;display:flex;flex-direction:column}
-.linkname{font-weight:600;font-size:14px}
-.linkvalue{color:var(--dim);font-size:13px;word-break:break-all}
-.chev{color:var(--dim);font-size:20px;line-height:1}
-`;
+function fmtIn(ms) {
+  const d = ms - Date.now();
+  if (d <= 0) return "now";
+  const h = Math.floor(d / 3600000);
+  if (h >= 24) return `in ${Math.floor(h / 24)}d ${h % 24}h`;
+  if (h >= 1) return `in ${h}h ${Math.floor((d % 3600000) / 60000)}m`;
+  return `in ${Math.max(1, Math.floor(d / 60000))}m`;
+}
 
-function shell(title, active, body) {
-  const nav = [
-    ["/", "Dashboard"],
-    ["/accounts", "Accounts"],
-    ["/capacity", "Capacity"],
-    ["/models", "Models"],
-    ["/docs", "Setup"],
-    ["/about", "About"],
-    ["/login", "Sign in"],
-  ]
-    .map(([href, label]) => `<a href="${href}" class="${active === href ? "on" : ""}">${label}</a>`)
-    .join("");
+// parseWorkBuddyError turns the raw upstream error text (which can be a JSON
+// envelope, a sentence, or a mixture) into a short readable label plus the
+// full text for a tooltip.
+export function parseWorkBuddyError(raw) {
+  const full = String(raw || "").trim();
+  if (!full) return null;
+  let code = 0;
+  let msg = "";
+  const start = full.indexOf("{");
+  if (start !== -1) {
+    const end = full.lastIndexOf("}");
+    if (end > start) {
+      try {
+        const j = JSON.parse(full.slice(start, end + 1));
+        const d = j?.error?.data ?? j?.error ?? j ?? {};
+        code = Number(d.code) || 0;
+        msg = d.msg || d.message || j?.error?.message || "";
+      } catch {}
+    }
+  }
+  if (!msg) {
+    const m = full.match(/WorkBuddy:\s*(.+?)(?:\s*\(HTTP \d+|\s*\(code \d+|$)/);
+    msg = m ? m[1] : full;
+  }
+  const text = String(msg || full);
+  const low = text.toLowerCase();
 
-  return `<!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${esc(title)} — WorkBuddy Proxy</title>
-<style>${CSS}</style>
-</head><body>
-<header><div class="wrap"><nav><span class="brand">WorkBuddy Proxy</span>${nav}</nav></div></header>
-<div class="wrap">
-${body}
-</div>
-</body></html>`;
+  let short = "";
+  if (code === 14018 || code === 6005 || /credits? (?:are )?exhausted|insufficient credits|credit balance/.test(low)) {
+    short = "Credits exhausted";
+  } else if (code === 6004 || /frequency limit|rate limit|too many requests|usage exceeds/.test(low)) {
+    const when = text.match(/reset at ([0-9]{4}-[0-9]{2}-[0-9]{2})[ T]([0-9]{2}:[0-9]{2}:[0-9]{2})\s*UTC([+-]\d{1,2})?/i);
+    if (when) {
+      let zone = "Z";
+      if (when[3]) {
+        const sign = when[3].startsWith("-") ? "-" : "+";
+        const hours = String(Math.abs(Number.parseInt(when[3], 10))).padStart(2, "0");
+        zone = `${sign}${hours}:00`;
+      }
+      const at = Date.parse(`${when[1]}T${when[2]}${zone}`);
+      short = Number.isFinite(at) ? `Rate limited until ${fmtWhen(at)}` : "Rate limited";
+    } else short = "Rate limited";
+  } else if (code === 11115 || /prompt is too long/.test(low)) {
+    short = "Prompt too long";
+  } else if (code === 11158 || /not (?:in|part of) (?:the )?plan|paywall|not available for/.test(low)) {
+    short = "Model not in plan";
+  } else if (code === 11102 || code === 11103 || /model (?:not found|does not exist)/.test(low)) {
+    short = "Model unavailable";
+  } else if (/sign in again|token (?:expired|invalid)|unauthorized/.test(low)) {
+    short = "Sign-in needed";
+  } else if (/did not answer in time|timeout|timed out/.test(low)) {
+    short = "Upstream timeout";
+  } else {
+    short = text.length > 64 ? text.slice(0, 61).trimEnd() + "…" : text;
+  }
+  return { short, full: full.length > 600 ? full.slice(0, 600) + "…" : full };
 }
 
 // ---------------------------------------------------------------------------
-// about
+// styles
 // ---------------------------------------------------------------------------
 
-// The developer card mirrors the app's About page: one row per place the
-// author can be reached. The icons are inline SVG so the page needs no network.
+const CSS = `
+:root{color-scheme:light;--bg:#f4f6f9;--card:#ffffff;--line:#e3e7ee;--fg:#101828;--dim:#667085;--faint:#98a2b3;--accent:#2563eb;--accent-soft:#eaf0ff;--ok:#0e9f6e;--ok-soft:#e6f6ef;--bad:#d92d20;--bad-soft:#fdecea;--warn:#b54708;--warn-soft:#fef4e6;--shadow:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.06);--mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace}
+html[data-theme=dark]{color-scheme:dark;--bg:#0f1218;--card:#161b24;--line:#273040;--fg:#e8edf5;--dim:#9aa6b8;--faint:#6b7789;--accent:#5b8cff;--accent-soft:#1c2946;--ok:#34c38f;--ok-soft:#133026;--bad:#f97066;--bad-soft:#3a1a18;--warn:#f5b04c;--warn-soft:#382a15;--shadow:0 1px 2px rgba(0,0,0,.35)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Ubuntu,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--accent)}
+.wrap{max-width:1120px;margin:0 auto;padding:0 22px 64px}
+header{background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:20}
+header .wrap{padding:0 22px}
+nav{display:flex;align-items:center;gap:2px;height:56px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px;letter-spacing:-.01em;margin-right:18px;color:var(--fg);text-decoration:none}
+.brand .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
+nav a.tab{color:var(--dim);text-decoration:none;padding:7px 12px;border-radius:8px;font-size:13.5px;font-weight:500}
+nav a.tab:hover{background:var(--bg);color:var(--fg)}
+nav a.tab.on{color:var(--accent);background:var(--accent-soft);font-weight:600}
+nav .sp{flex:1}
+.chip-ver{font:12px var(--mono);color:var(--dim);border:1px solid var(--line);border-radius:20px;padding:3px 10px;cursor:pointer;background:transparent}
+.chip-ver:hover{color:var(--fg);border-color:var(--faint)}
+.icon-btn{background:transparent;border:1px solid var(--line);color:var(--dim);width:32px;height:32px;border-radius:8px;cursor:pointer;font-size:15px;line-height:1;display:inline-flex;align-items:center;justify-content:center;padding:0}
+.icon-btn:hover{color:var(--fg);background:var(--bg)}
+h1{font-size:23px;margin:28px 0 4px;letter-spacing:-.02em;font-weight:700}
+p.sub{color:var(--dim);margin:0 0 22px;font-size:13.5px}
+h2{font-size:15px;margin:26px 0 10px;letter-spacing:-.01em;font-weight:650}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:18px 20px;margin-bottom:14px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:14px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:15px 17px}
+.kpi .lbl{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em;font-weight:600}
+.kpi .val{font-size:21px;font-weight:700;margin-top:5px;letter-spacing:-.01em}
+.kpi .val small{font-size:13px;font-weight:500;color:var(--dim)}
+.kpi .meta{font-size:12.5px;color:var(--dim);margin-top:5px}
+.bar{height:6px;border-radius:4px;background:var(--line);overflow:hidden;margin-top:9px}
+.bar>i{display:block;height:100%;border-radius:4px;background:var(--ok)}
+.bar.warn>i{background:var(--warn)}
+.bar.bad>i{background:var(--bad)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:820px){.grid2{grid-template-columns:1fr}}
+.kv{display:grid;grid-template-columns:150px 1fr;gap:9px 16px;font-size:13.5px;align-items:center}
+.kv .k{color:var(--dim)}
+code,.mono{font-family:var(--mono);font-size:12.5px}
+code.inl{background:var(--bg);border:1px solid var(--line);padding:1px 6px;border-radius:5px}
+.copybox{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.copybox code{background:var(--bg);border:1px solid var(--line);padding:5px 9px;border-radius:7px;word-break:break-all;flex:1;min-width:140px}
+button,.btn{background:var(--accent);color:#fff;border:0;padding:8px 13px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:6px;font-family:inherit;line-height:1.3}
+button:hover,.btn:hover{filter:brightness(1.08)}
+button:disabled{opacity:.55;cursor:default}
+button.ghost,.btn.ghost{background:var(--card);color:var(--fg);border:1px solid var(--line)}
+button.ghost:hover,.btn.ghost:hover{background:var(--bg);filter:none}
+button.danger{background:transparent;color:var(--bad);border:1px solid var(--bad);}
+button.danger:hover{background:var(--bad-soft);filter:none}
+button.sm,.btn.sm{padding:4px 9px;font-size:12px;border-radius:7px}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:20px;font-size:11.5px;font-weight:600;white-space:nowrap}
+.pill.ok{background:var(--ok-soft);color:var(--ok)}
+.pill.bad{background:var(--bad-soft);color:var(--bad)}
+.pill.warn{background:var(--warn-soft);color:var(--warn)}
+.pill.dim{background:var(--bg);color:var(--dim);border:1px solid var(--line)}
+.pill.acc{background:var(--accent-soft);color:var(--accent)}
+.tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:5px;background:var(--bg);color:var(--dim);border:1px solid var(--line);margin-right:4px}
+.tag.free{background:var(--ok-soft);color:var(--ok);border-color:transparent}
+.tag.think{background:var(--accent-soft);color:var(--accent);border-color:transparent}
+.tag.primary{background:var(--accent-soft);color:var(--accent);border-color:transparent}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th{text-align:left;color:var(--dim);font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.04em;padding:0 10px 9px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+tr:last-child td{border-bottom:0}
+tbody tr:hover{background:var(--bg)}
+.acts{display:flex;gap:6px;flex-wrap:wrap}
+.sub2{color:var(--dim);font-size:12px;margin-top:2px}
+.err{color:var(--bad);font-size:12px;margin-top:4px;cursor:help;max-width:260px}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:16px}
+input[type=search],select{background:var(--card);border:1px solid var(--line);color:var(--fg);padding:8px 11px;border-radius:8px;font:inherit;font-size:13.5px;outline:none}
+input[type=search]:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+input[type=search]{flex:1;min-width:200px}
+.fchip{border:1px solid var(--line);background:var(--card);color:var(--dim);border-radius:20px;padding:5px 12px;font-size:12.5px;font-weight:600;cursor:pointer}
+.fchip.on{background:var(--accent-soft);color:var(--accent);border-color:transparent}
+pre{background:var(--bg);border:1px solid var(--line);padding:13px 15px;border-radius:10px;overflow-x:auto;font-family:var(--mono);font-size:12px;line-height:1.6;margin:0;white-space:pre}
+pre .mdl{color:var(--accent);font-weight:600}
+pre.raw{max-height:60vh}
+.note{color:var(--dim);font-size:12.5px;margin-top:9px}
+.empty{color:var(--dim);text-align:center;padding:36px 0;font-size:13.5px}
+details{margin-top:4px}
+details summary{cursor:pointer;color:var(--dim);font-size:13px;font-weight:600;padding:4px 0}
+details[open] summary{margin-bottom:10px}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.ordchip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--card);border-radius:20px;padding:4px 11px 4px 5px;font-size:12.5px}
+.ordchip b{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;background:var(--accent-soft);color:var(--accent);font-size:11px}
+.tabs{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin-bottom:14px}
+.tabs button{background:transparent;color:var(--dim);border:0;border-bottom:2px solid transparent;border-radius:0;padding:8px 12px;font-size:13px}
+.tabs button:hover{color:var(--fg);filter:none}
+.tabs button.on{color:var(--accent);border-bottom-color:var(--accent)}
+.hidden{display:none!important}
+.modal-bg{position:fixed;inset:0;background:rgba(16,24,40,.45);display:none;align-items:flex-start;justify-content:center;z-index:50;padding:60px 16px 20px;overflow-y:auto}
+.modal-bg.open{display:flex}
+.modal{background:var(--card);border:1px solid var(--line);border-radius:16px;max-width:560px;width:100%;padding:22px 24px;box-shadow:0 20px 50px rgba(16,24,40,.25)}
+.modal h3{margin:0 0 4px;font-size:17px}
+.modal .close{float:right}
+.linkrow{display:flex;align-items:center;gap:12px;padding:11px 6px;border-bottom:1px solid var(--line);text-decoration:none;color:var(--fg)}
+.linkrow:last-child{border-bottom:0}
+.linkicon{flex:0 0 32px;width:32px;height:32px;border-radius:50%;display:flex;align-items:center;justify-content:center}
+.linktext{flex:1;min-width:0;display:flex;flex-direction:column}
+.linkname{font-weight:600;font-size:13px}
+.linkvalue{color:var(--dim);font-size:12px}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:s .8s linear infinite;vertical-align:-2px}
+@keyframes s{to{transform:rotate(360deg)}}
+.footer{margin-top:34px;padding-top:16px;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;color:var(--faint);font-size:12px}
+.footer a{color:var(--dim)}
+.copy{cursor:pointer}
+.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 15px;border-radius:9px;font-size:13px;z-index:80;opacity:0;transition:opacity .15s;pointer-events:none}
+.toast.show{opacity:1}
+@media(max-width:640px){.kv{grid-template-columns:1fr}.kv .k{margin-top:6px}}
+`;
+
+// ---------------------------------------------------------------------------
+// developer links (shown in the About modal)
+// ---------------------------------------------------------------------------
+
 const LINKS = [
   {
     label: "Telegram",
@@ -158,20 +258,712 @@ const LINKS = [
   },
 ];
 
+function aboutModal(base) {
+  const rows = LINKS.map(
+    (l) => `<a class="linkrow" href="${l.href}" target="_blank" rel="noopener noreferrer">
+      <span class="linkicon" style="background:${l.color}">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="#fff" aria-hidden="true">${l.icon}</svg>
+      </span>
+      <span class="linktext"><span class="linkname">${esc(l.label)}</span><span class="linkvalue">${esc(l.value)}</span></span>
+      <span style="color:var(--faint)">›</span>
+    </a>`,
+  ).join("");
+  return `<div class="modal-bg" id="aboutModal" onclick="if(event.target===this)closeAbout()">
+  <div class="modal">
+    <button class="icon-btn close" onclick="closeAbout()" aria-label="Close">✕</button>
+    <h3>WorkBuddy Proxy</h3>
+    <p class="note" style="margin-top:0">A local OpenAI and Anthropic compatible proxy over WorkBuddy AI. It signs in through the browser and keeps the tokens on this machine.</p>
+    <div class="kv" style="margin:14px 0 6px">
+      <div class="k">Version</div><div class="mono">${esc(APP_VERSION)}</div>
+      <div class="k">Licence</div><div>MIT</div>
+      <div class="k">Runs on</div><div>Linux and Windows 10 or newer, Node.js 18 or newer</div>
+      <div class="k">Panel</div><div class="mono">${esc(base)}</div>
+      <div class="k">Data</div><div class="mono" style="word-break:break-all">${esc(storeFile)}</div>
+    </div>
+    <h2 style="margin:18px 0 6px">Developer</h2>
+    <div>${rows}</div>
+  </div>
+</div>`;
+}
+
+const SCRIPT = `
+function cp(text){
+  const t=typeof text==='string'?text:text.textContent.trim();
+  const done=()=>{toast('Copied');};
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(()=>fallbackCopy(t,done));}
+  else fallbackCopy(t,done);
+}
+function fallbackCopy(t,done){
+  const ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.select();try{document.execCommand('copy')}catch(e){}document.body.removeChild(ta);done();
+}
+let toastTimer=null;
+function toast(msg){
+  let el=document.getElementById('toast');
+  if(!el){el=document.createElement('div');el.id='toast';el.className='toast';document.body.appendChild(el);}
+  el.textContent=msg;el.classList.add('show');
+  clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('show'),1400);
+}
+function openAbout(){document.getElementById('aboutModal')?.classList.add('open')}
+function closeAbout(){document.getElementById('aboutModal')?.classList.remove('open')}
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeAbout()});
+function toggleTheme(){
+  const root=document.documentElement;
+  const next=root.getAttribute('data-theme')==='dark'?'light':'dark';
+  root.setAttribute('data-theme',next);
+  try{localStorage.setItem('wbp-theme',next)}catch(e){}
+  const b=document.getElementById('themeBtn');if(b)b.textContent=next==='dark'?'☀':'☾';
+}
+(function(){
+  try{const t=localStorage.getItem('wbp-theme');if(t==='dark'){document.documentElement.setAttribute('data-theme','dark');}}
+  catch(e){}
+  document.addEventListener('DOMContentLoaded',()=>{
+    const b=document.getElementById('themeBtn');
+    if(b)b.textContent=document.documentElement.getAttribute('data-theme')==='dark'?'☀':'☾';
+  });
+})();
+`;
+
+function shell(title, active, body, { base = "", extraHead = "", autoAbout = false } = {}) {
+  const nav = [
+    ["/", "Overview"],
+    ["/accounts", "Accounts"],
+    ["/models", "Models"],
+    ["/docs", "Connect"],
+  ]
+    .map(([href, label]) => `<a class="tab ${active === href ? "on" : ""}" href="${href}">${label}</a>`)
+    .join("");
+
+  return `<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(title)} — WorkBuddy Proxy</title>
+<style>${CSS}</style>
+${extraHead}
+</head><body>
+<header><div class="wrap"><nav>
+  <a class="brand" href="/"><span class="dot"></span>WorkBuddy Proxy</a>
+  ${nav}
+  <span class="sp"></span>
+  <button class="chip-ver" onclick="openAbout()" title="About">v${esc(APP_VERSION)}</button>
+  <button class="icon-btn" id="themeBtn" onclick="toggleTheme()" title="Light / dark">☾</button>
+</nav></div></header>
+<div class="wrap">
+${body}
+<div class="footer">
+  <span>WorkBuddy Proxy v${esc(APP_VERSION)} · MIT</span>
+  <span><a href="#" onclick="openAbout();return false">About &amp; developer</a> · <a href="/docs">Connect</a></span>
+</div>
+</div>
+${aboutModal(base)}
+<script>${SCRIPT}${autoAbout ? "document.addEventListener('DOMContentLoaded',()=>setTimeout(openAbout,50));" : ""}</script>
+${extraHead ? "" : ""}
+</body></html>`;
+}
+
+// ---------------------------------------------------------------------------
+// overview
+// ---------------------------------------------------------------------------
+
+function creditSummary() {
+  const live = accounts().filter((a) => !a.disabled);
+  const pool = poolCredits(accounts());
+  const byKind = new Map();
+  for (const a of live) {
+    const c = creditInfo(a);
+    if (!c) continue;
+    for (const g of c.groups ?? []) {
+      const cur = byKind.get(g.kind) ?? { name: g.name, total: 0, remain: 0 };
+      cur.total += g.total;
+      cur.remain += g.remain;
+      byKind.set(g.kind, cur);
+    }
+  }
+  return { pool, byKind };
+}
+
+function creditBar(pool) {
+  const pct = pool.total > 0 ? Math.round((pool.remain / pool.total) * 100) : 0;
+  const cls = pct > 40 ? "" : pct > 15 ? " warn" : " bad";
+  return `<div class="bar${cls}"><i style="width:${pct}%"></i></div>`;
+}
+
+export function renderHome({ base, models = [] }) {
+  const s = summary();
+  const key = apiKey();
+  const order = orderedAccounts({ includeCooling: true });
+  const live = s.filter((a) => !a.disabled).length;
+  const usable = s.filter((a) => !a.disabled && !a.needsLogin && !a.cooling).length;
+  const spent = s.reduce((n, a) => n + a.out.length, 0);
+  const { pool, byKind } = creditSummary();
+  const readyModels = models.filter((m) => {
+    const r = modelReport(accounts(), m.id);
+    return live > 0 && r.ready > 0;
+  }).length;
+
+  const ready = s.length > 0 && usable > 0;
+  const statusPill = !s.length
+    ? '<span class="pill bad">no account</span>'
+    : ready
+      ? '<span class="pill ok">Ready</span>'
+      : '<span class="pill warn">Degraded</span>';
+
+  const creditVal = pool.known
+    ? `${pool.remain.toFixed(2)} <small>/ ${pool.total.toFixed(2)} left</small>`
+    : '<small>not read yet</small>';
+  const creditMeta = pool.known
+    ? `${pool.known} of ${live} accounts read${byKind.get("plan_base") ? ` · Plan Base ${byKind.get("plan_base").remain.toFixed(2)}` : ""}${byKind.get("benefit") ? ` · Reward ${byKind.get("benefit").remain.toFixed(2)}` : ""}`
+    : "credits are read when the capacity is refreshed";
+
+  const defaultModel =
+    models.find((m) => isFreeModel(m.id))?.id || models.find((m) => m.id === "deepseek-v4.1-flash")?.id || models[0]?.id || "deepseek-v4.1-flash";
+
+  const orderChips = order.length
+    ? order
+        .map(
+          (a, i) =>
+            `<span class="ordchip"><b>${i + 1}</b>${esc(a.label)}${a.primary ? ' <span class="tag primary">primary</span>' : ""}</span>`,
+        )
+        .join("")
+    : '<span style="color:var(--dim)">none</span>';
+
+  const body = `
+<h1>Overview</h1>
+<p class="sub">A local OpenAI and Anthropic compatible proxy over WorkBuddy AI, signed in through the browser. No API key from WorkBuddy is needed.</p>
+
+<div class="kpis">
+  <div class="kpi">
+    <div class="lbl">Proxy status</div>
+    <div class="val">${statusPill}</div>
+    <div class="meta">${live} account${live === 1 ? "" : "s"} enabled${spent ? ` · ${spent} model allowance${spent === 1 ? "" : "s"} spent` : ""}</div>
+  </div>
+  <div class="kpi">
+    <div class="lbl">Accounts</div>
+    <div class="val">${usable} <small>/ ${s.length} active</small></div>
+    <div class="meta">${s.find((a) => a.primary) ? `Primary: ${esc(s.find((a) => a.primary).label)}` : "No primary account"}</div>
+  </div>
+  <div class="kpi">
+    <div class="lbl">Credits left</div>
+    <div class="val">${creditVal}</div>
+    ${pool.known ? creditBar(pool) : ""}
+    <div class="meta">${esc(creditMeta)}</div>
+  </div>
+  <div class="kpi">
+    <div class="lbl">Models available</div>
+    <div class="val">${readyModels} <small>/ ${models.length}</small></div>
+    <div class="meta"><a href="/models">See all models and capacity</a></div>
+  </div>
+</div>
+
+<div class="grid2">
+  <div class="card">
+    <h2 style="margin-top:0">Quick connect</h2>
+    <div class="kv">
+      <div class="k">OpenAI base URL</div>
+      <div class="copybox"><code id="openaiBase">${esc(base)}/v1</code><button class="sm ghost" onclick="cp(document.getElementById('openaiBase'))">Copy</button></div>
+      <div class="k">Anthropic base URL</div>
+      <div class="copybox"><code id="anthropicBase">${esc(base)}</code><button class="sm ghost" onclick="cp(document.getElementById('anthropicBase'))">Copy</button></div>
+      <div class="k">API key</div>
+      <div class="copybox">
+        <code id="apiKey" data-key="${esc(key)}" data-shown="0" style="flex:1">${"•".repeat(Math.min(24, Math.max(8, String(key).length)))}</code>
+        <button class="sm ghost" id="showKeyBtn" onclick="toggleKey()">Show</button>
+        <button class="sm ghost" onclick="cp(document.getElementById('apiKey').dataset.key)">Copy</button>
+      </div>
+    </div>
+    <div class="note">Loopback callers are accepted without the key. The key matters for anything reaching this machine from another one.</div>
+    <div style="margin-top:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <button onclick="testConn(this)" data-model="${esc(defaultModel)}">Test connection</button>
+      <span id="testResult" class="note" style="margin:0"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">Failover order</h2>
+    <p class="note" style="margin-top:0">Primary first, then the other accounts in the order they were added. Never round-robin.</p>
+    <div class="chips">${orderChips}</div>
+    <h2 style="margin-top:20px">Capacity</h2>
+    <div class="note" style="margin-top:0">${
+      spent
+        ? `${spent} model allowance${spent === 1 ? "" : "s"} spent across the pool — <a href="/models">see which models</a>.`
+        : `${live} account${live === 1 ? "" : "s"} with every allowance open.`
+    }</div>
+    <div class="note">Capacity is metered per account and per model. A model that runs out is skipped until its reset time; its twin model is tried next.</div>
+  </div>
+</div>
+
+<script>
+function toggleKey(){
+  const el=document.getElementById('apiKey');
+  const btn=document.getElementById('showKeyBtn');
+  const shown=el.dataset.shown==='1';
+  if(shown){el.textContent='•'.repeat(Math.min(24,Math.max(8,el.dataset.key.length)));el.dataset.shown='0';btn.textContent='Show';}
+  else{el.textContent=el.dataset.key;el.dataset.shown='1';btn.textContent='Hide';}
+}
+async function testConn(btn){
+  const out=document.getElementById('testResult');
+  const model=btn.dataset.model;
+  const key=document.getElementById('apiKey').dataset.key;
+  btn.disabled=true;out.innerHTML='<span class="spin"></span> Testing…';
+  const t0=performance.now();
+  try{
+    const r=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},body:JSON.stringify({model:model,max_tokens:16,stream:false,messages:[{role:'user',content:'ping'}]})});
+    const ms=Math.round(performance.now()-t0);
+    if(r.ok){out.innerHTML='<span class="pill ok">Connected</span> <span class="mono">'+ms+' ms</span>';}
+    else{let m='HTTP '+r.status;try{const j=await r.json();m=j.error&&j.error.message?j.error.message:m;}catch(e){}out.innerHTML='<span class="pill bad">Failed</span> <span class="mono">'+m.slice(0,80)+'</span>';}
+  }catch(e){out.innerHTML='<span class="pill bad">Failed</span> <span class="mono">'+String(e.message||e).slice(0,80)+'</span>';}
+  btn.disabled=false;
+}
+</script>`;
+
+  return shell("Overview", "/", body, { base });
+}
+
+// ---------------------------------------------------------------------------
+// accounts
+// ---------------------------------------------------------------------------
+
+function statusPillOf(a) {
+  if (a.disabled) return '<span class="pill dim">disabled</span>';
+  if (a.needsLogin) return '<span class="pill bad">needs sign-in</span>';
+  if (a.cooling) return `<span class="pill warn">rate-limited ${a.cooldownSeconds}s</span>`;
+  if (a.credit && Number(a.credit.remain) <= 0) return '<span class="pill warn">credits empty</span>';
+  if (a.out.length) return '<span class="pill warn">limited</span>';
+  return '<span class="pill ok">ready</span>';
+}
+
+export function renderAccounts({ base }) {
+  const s = summary();
+  const order = orderedAccounts({ includeCooling: true });
+  const orderIds = order.map((a) => a.id);
+  const { pool, byKind } = creditSummary();
+  const planBase = byKind.get("plan_base");
+  const reward = byKind.get("benefit");
+
+  const rows = s
+    .map((a) => {
+      const position = a.disabled ? "—" : orderIds.indexOf(a.id) + 1;
+      const err = parseWorkBuddyError(a.lastError);
+      const c = creditInfo(a);
+      const remain = c ? c.remain : Number(a.credit?.remain) || 0;
+      const total = c ? c.total : Number(a.credit?.total) || 0;
+      const pct = total > 0 ? Math.round((remain / total) * 100) : 0;
+      const barCls = pct > 40 ? "" : pct > 15 ? " warn" : " bad";
+      const creditCell = c || a.credit
+        ? `<span class="mono">${remain.toFixed(2)}</span> <span style="color:var(--dim)">/ ${total.toFixed(2)}</span>
+           <div class="bar${barCls}" style="max-width:130px"><i style="width:${pct}%"></i></div>
+           <div class="sub2">${esc(a.credit?.plan || c?.plan || "")}</div>`
+        : '<span style="color:var(--dim)">—</span>';
+      const outCell = a.out.length
+        ? a.out
+            .slice(0, 4)
+            .map(
+              (x) =>
+                `<div class="mono">${esc(x.model)}${x.credit ? ' <span class="tag">paid only</span>' : x.blocked ? ' <span class="tag">plan</span>' : ""}${x.until ? ` <span class="sub2">· ${fmtIn(x.until)}</span>` : ""}</div>`,
+            )
+            .join("") + (a.out.length > 4 ? `<div class="sub2">+${a.out.length - 4} more</div>` : "")
+        : '<span style="color:var(--dim)">none</span>';
+      const shortId = String(a.uid || a.id || "").slice(0, 8);
+      return `<tr>
+      <td style="width:42px">${a.primary ? '<span class="tag primary">primary</span>' : `<span class="mono" style="color:var(--dim)">${position || ""}</span>`}</td>
+      <td>
+        <div style="font-weight:600">${esc(a.label)}</div>
+        <div class="sub2"><span class="mono copy" title="Click to copy id" onclick="cp('${esc(a.uid || a.id)}')">${esc(shortId)}</span></div>
+      </td>
+      <td>${statusPillOf(a)}${err ? `<div class="err" title="${esc(err.full)}">${esc(err.short)}</div>` : ""}</td>
+      <td>${creditCell}</td>
+      <td>${outCell}</td>
+      <td class="mono">${fmtLeft(a.expires)}<div class="sub2">${a.expires ? fmtWhen(a.expires) : ""}</div></td>
+      <td class="mono">${a.requests || 0}</td>
+      <td>
+        <div class="acts">
+          ${a.primary ? "" : `<button class="sm ghost" onclick="act('/accounts/primary',{id:'${esc(a.id)}'})">Make primary</button>`}
+          ${a.cooling || a.needsLogin || a.out.length || err ? `<button class="sm ghost" onclick="act('/accounts/reset-cooldown',{id:'${esc(a.id)}',clearQuota:true})">Reset</button>` : ""}
+          <button class="sm ghost" onclick="act('/accounts/toggle',{id:'${esc(a.id)}',disabled:${!a.disabled}})">${a.disabled ? "Enable" : "Disable"}</button>
+          <button class="sm danger" onclick="if(confirm('Remove this account?'))act('/accounts/remove',{id:'${esc(a.id)}'})">Remove</button>
+        </div>
+      </td>
+    </tr>`;
+    })
+    .join("");
+
+  const body = `
+<h1>Accounts</h1>
+<p class="sub">Requests go to the primary account first. If it fails, the next account takes the request — never round-robin.</p>
+
+<div class="toolbar">
+  <a class="btn" href="/login">+ Add account</a>
+  <span class="note" style="margin:0">Signing in the same account again just refreshes its tokens.</span>
+</div>
+
+<div class="kpis">
+  <div class="kpi">
+    <div class="lbl">Total credits left</div>
+    <div class="val">${pool.known ? `${pool.remain.toFixed(2)} <small>/ ${pool.total.toFixed(2)}</small>` : "<small>not read yet</small>"}</div>
+    ${pool.known ? creditBar(pool) : ""}
+  </div>
+  <div class="kpi">
+    <div class="lbl">Plan Base Credits</div>
+    <div class="val">${planBase ? planBase.remain.toFixed(2) : "—"} <small>${planBase ? `/ ${planBase.total.toFixed(2)}` : ""}</small></div>
+    <div class="meta">Monthly plan allowance, summed across accounts</div>
+  </div>
+  <div class="kpi">
+    <div class="lbl">Platform Reward Credits</div>
+    <div class="val">${reward ? reward.remain.toFixed(2) : "—"} <small>${reward ? `/ ${reward.total.toFixed(2)}` : ""}</small></div>
+    <div class="meta">Bonus pack, spent after the plan allowance</div>
+  </div>
+</div>
+
+<div class="card" style="padding:8px 8px 4px">
+${
+  s.length
+    ? `<div class="scroll"><table>
+  <thead><tr><th></th><th>Account</th><th>Status</th><th>Credits</th><th>Models out</th><th>Token life</th><th>Requests</th><th></th></tr></thead>
+  <tbody>${rows}</tbody>
+</table></div>`
+    : '<div class="empty">No account yet. Use “+ Add account” to sign in with a browser.</div>'
+}
+</div>
+
+<details>
+  <summary>How the order is chosen and how capacity is protected</summary>
+  <div class="card">
+    <div class="kv">
+      <div class="k">Step 1</div><div>the <strong>primary</strong> account</div>
+      <div class="k">Step 2</div><div>the remaining accounts, oldest first</div>
+      <div class="k">Skip first</div><div>an account whose allowance for the requested model is spent goes behind the others, not out of the pool</div>
+      <div class="k">On failure</div><div>a spent model is recorded for that model only; a dead token or a dead server rests the whole account</div>
+      <div class="k">Never</div><div>round-robin, load balancing, or random choice</div>
+      <div class="k">Per model</div><div>every answer reports its own remaining share; a spent model is skipped until its reset time</div>
+      <div class="k">Stand-in model</div><div>when a model is out everywhere, its free or paid twin is used, since it draws on a separate allowance</div>
+      <div class="k">Pacing</div><div>up to four requests per account at a time, with a small gap between them</div>
+      <div class="k">Brief wait</div><div>if capacity returns within fifteen seconds, the request waits instead of failing</div>
+      <div class="k">Token store</div><div class="mono">${esc(storeFile)}</div>
+    </div>
+  </div>
+</details>
+
+<script>
+async function act(path, body){
+  const r = await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(r.ok) location.reload(); else alert('Failed: '+r.status);
+}
+setTimeout(()=>location.reload(),30000);
+</script>`;
+
+  return shell("Accounts", "/accounts", body, { base });
+}
+
+// ---------------------------------------------------------------------------
+// models (list + capacity merged)
+// ---------------------------------------------------------------------------
+
+function vendorOf(id) {
+  if (id.startsWith("glm")) return "GLM";
+  if (id.startsWith("gpt")) return "OpenAI";
+  if (id.startsWith("grok")) return "xAI";
+  if (id.startsWith("gemini")) return "Google";
+  if (id.startsWith("claude")) return "Anthropic";
+  if (id.startsWith("deepseek")) return "DeepSeek";
+  if (id.startsWith("kimi")) return "Moonshot";
+  if (id.startsWith("minimax")) return "MiniMax";
+  if (id.startsWith("step")) return "StepFun";
+  if (id.startsWith("hy")) return "Hunyuan";
+  return "WorkBuddy";
+}
+
+function capacityCell(model, live) {
+  if (!live) return '<span class="pill dim">no account</span>';
+  const r = modelReport(accounts(), model);
+  if (r.blocked >= live) return '<span class="pill dim">not in plan</span>';
+  if (r.ready === 0) {
+    return `<span class="pill bad">out</span>${r.nextResetAt ? `<div class="sub2">back ${fmtIn(r.nextResetAt)}</div>` : ""}`;
+  }
+  if (r.ready < live) {
+    return `<span class="pill warn">${r.ready}/${live} left</span>${r.nextResetAt ? `<div class="sub2">reset ${fmtIn(r.nextResetAt)}</div>` : ""}`;
+  }
+  return `<span class="pill ok">${r.ready}/${live}</span>`;
+}
+
+export function renderModels({ models, base }) {
+  const s = summary();
+  const live = s.filter((a) => !a.disabled).length;
+  const groups = new Map();
+  for (const m of models) {
+    const vendor = vendorOf(m.id);
+    if (!groups.has(vendor)) groups.set(vendor, []);
+    groups.get(vendor).push(m);
+  }
+
+  const sections = [...groups.entries()]
+    .map(([vendor, list]) => {
+      const rows = list
+        .map((m) => {
+          const chain = fallbackChain(m.id).slice(1);
+          const r = modelReport(accounts(), m.id);
+          const avail = live > 0 && r.ready > 0;
+          const tags = [
+            m.reasoning ? '<span class="tag think">thinking</span>' : "",
+            isFreeModel(m.id) ? '<span class="tag free">0 credit</span>' : m.free ? '<span class="tag free">free</span>' : "",
+          ].join("");
+          return `<tr data-id="${esc(m.id)}" data-name="${esc(m.name)}" data-free="${isFreeModel(m.id) || m.free ? "1" : "0"}" data-think="${m.reasoning ? "1" : "0"}" data-avail="${avail ? "1" : "0"}">
+        <td>
+          <div class="mono copy" title="Click to copy" onclick="cp(this)" style="font-weight:600">${esc(m.id)}</div>
+          <div class="sub2">${esc(m.name)}</div>
+        </td>
+        <td class="mono">${fmtNum(m.context)}</td>
+        <td class="mono">${fmtNum(m.output)}</td>
+        <td>${capacityCell(m.id, live)}</td>
+        <td>${tags}</td>
+        <td class="mono">${chain.length ? chain.map((t) => `${esc(t)}${isFreeModel(t) ? ' <span class="tag free">0</span>' : ""}`).join("<br>") : '<span style="color:var(--dim)">—</span>'}</td>
+      </tr>`;
+        })
+        .join("");
+      return `<div class="group" data-group="${esc(vendor)}">
+      <h2>${esc(vendor)} <span class="tag">${list.length}</span></h2>
+      <div class="card" style="padding:8px 8px 4px">
+        <div class="scroll"><table>
+          <thead><tr><th>Model id / name</th><th>Context</th><th>Max out</th><th>Capacity</th><th>Tags</th><th>Tried next when out</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>
+      </div></div>`;
+    })
+    .join("");
+
+  const body = `
+<h1>Models</h1>
+<p class="sub">${models.length} models on this plan, read from WorkBuddy's own product config. Use the id in the <code class="inl">model</code> field exactly as written.</p>
+
+<div class="toolbar">
+  <input id="q" type="search" placeholder="Search by id or name…" autocomplete="off">
+  <button class="fchip on" data-f="all" onclick="setFilter(this)">All</button>
+  <button class="fchip" data-f="free" onclick="setFilter(this)">0 Credit</button>
+  <button class="fchip" data-f="think" onclick="setFilter(this)">Thinking</button>
+  <button class="fchip" data-f="avail" onclick="setFilter(this)">Available</button>
+  <a class="btn ghost" href="/models?refresh=1">Refresh from server</a>
+  <button class="btn ghost" onclick="openRaw()">Raw JSON</button>
+</div>
+${sections || '<div class="empty">No models reported.</div>'}
+<p class="note">Context and output are token counts. "thinking" means the model exposes a reasoning channel. Click a model id to copy it.</p>
+
+<div class="modal-bg" id="rawModal" onclick="if(event.target===this)closeRaw()">
+  <div class="modal" style="max-width:720px">
+    <button class="icon-btn close" onclick="closeRaw()" aria-label="Close">✕</button>
+    <h3>Raw model list</h3>
+    <p class="note" style="margin-top:2px">Response of <span class="mono">GET /v1/models</span></p>
+    <div class="toolbar" style="margin:10px 0"><button class="sm ghost" onclick="cp(document.getElementById('rawJson'))">Copy JSON</button></div>
+    <pre class="raw" id="rawJson">Loading…</pre>
+  </div>
+</div>
+
+<script>
+function setFilter(btn){
+  document.querySelectorAll('.fchip').forEach(b=>b.classList.toggle('on',b===btn));
+  applyFilter();
+}
+function applyFilter(){
+  const q=document.getElementById('q').value.trim().toLowerCase();
+  const f=document.querySelector('.fchip.on')?.dataset.f||'all';
+  document.querySelectorAll('tbody tr').forEach(tr=>{
+    const hitQ=!q||tr.dataset.id.toLowerCase().includes(q)||tr.dataset.name.toLowerCase().includes(q);
+    const hitF=f==='all'||(f==='free'&&tr.dataset.free==='1')||(f==='think'&&tr.dataset.think==='1')||(f==='avail'&&tr.dataset.avail==='1');
+    tr.style.display=hitQ&&hitF?'':'none';
+  });
+  document.querySelectorAll('.group').forEach(g=>{
+    const any=[...g.querySelectorAll('tbody tr')].some(tr=>tr.style.display!=='none');
+    g.style.display=any?'':'none';
+  });
+}
+document.getElementById('q').addEventListener('input',applyFilter);
+async function openRaw(){
+  document.getElementById('rawModal').classList.add('open');
+  const el=document.getElementById('rawJson');
+  try{const r=await fetch('/v1/models');el.textContent=JSON.stringify(await r.json(),null,2);}
+  catch(e){el.textContent='Failed to load: '+e.message;}
+}
+function closeRaw(){document.getElementById('rawModal').classList.remove('open')}
+</script>`;
+
+  return shell("Models", "/models", body, { base });
+}
+
+// compatibility: the old /capacity page is redirected to /models, but the
+// renderer stays available for direct callers.
+export function renderCapacity({ models, base }) {
+  return renderModels({ models, base });
+}
+
+// ---------------------------------------------------------------------------
+// connect (setup docs)
+// ---------------------------------------------------------------------------
+
+export function renderDocs({ base, models = [] }) {
+  const key = apiKey();
+  const ids = models.map((m) => m.id);
+  const preferred = ["deepseek-v4.1-flash", "hy4flash-free", "max-model"].filter((m) => ids.includes(m));
+  const rest = ids.filter((m) => !preferred.includes(m));
+  const list = [...preferred, ...rest];
+  const def = list[0] || "deepseek-v4.1-flash";
+  const opts = list.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join("");
+  const mdl = `<span class="mdl">${esc(def)}</span>`;
+
+  const panels = [
+    {
+      id: "zcode",
+      label: "ZCode",
+      body: `<div class="kv">
+        <div class="k">Provider type</div><div>OpenAI compatible</div>
+        <div class="k">Base URL</div><div class="mono">${esc(base)}/v1</div>
+        <div class="k">API key</div><div class="mono">${esc(key)}</div>
+        <div class="k">Model id</div><div class="mono">${mdl}</div>
+        <div class="k">Auth header</div><div class="mono">Authorization: Bearer ${esc(key)}</div>
+      </div>
+      <p class="note">Any key works for a local client on this machine. Use the exact key above if the client runs elsewhere and reaches this machine over the network.</p>`,
+    },
+    {
+      id: "claude",
+      label: "Claude Code",
+      body: `<p class="note" style="margin-top:0">Claude Code speaks the Anthropic Messages API. Point it at this proxy and use the Anthropic base URL (no <span class="mono">/v1</span> suffix).</p>
+      <pre>export ANTHROPIC_BASE_URL=${esc(base)}
+export ANTHROPIC_AUTH_TOKEN=${esc(key)}
+export ANTHROPIC_MODEL=${mdl}</pre>
+      <p class="note">The proxy serves <span class="mono">POST /v1/messages</span> with the full streaming event sequence: <span class="mono">message_start</span>, <span class="mono">content_block_start</span>, <span class="mono">thinking_delta</span>, <span class="mono">text_delta</span>, <span class="mono">input_json_delta</span>, <span class="mono">content_block_stop</span>, <span class="mono">message_delta</span>, <span class="mono">message_stop</span>.</p>`,
+    },
+    {
+      id: "cursor",
+      label: "Cursor / Cline / Roo Code",
+      body: `<div class="kv">
+        <div class="k">Provider</div><div>OpenAI compatible</div>
+        <div class="k">Base URL</div><div class="mono">${esc(base)}/v1</div>
+        <div class="k">API key</div><div class="mono">${esc(key)}</div>
+        <div class="k">Model</div><div class="mono">${mdl}</div>
+      </div>
+      <p class="note">Cline and Roo Code also accept the Anthropic format: use <span class="mono">${esc(base)}</span> as the Anthropic base URL and the same key.</p>`,
+    },
+    {
+      id: "opencode",
+      label: "OpenCode / Aider",
+      body: `<pre>OPENAI_BASE_URL=${esc(base)}/v1
+OPENAI_API_KEY=${esc(key)}
+OPENAI_MODEL=${mdl}</pre>
+      <p class="note">Aider: <span class="mono">aider --openai-api-base ${esc(base)}/v1 --openai-api-key ${esc(key)} --model ${def}</span></p>`,
+    },
+    {
+      id: "openwebui",
+      label: "Open WebUI",
+      body: `<div class="kv">
+        <div class="k">API URL</div><div class="mono">${esc(base)}/v1</div>
+        <div class="k">API key</div><div class="mono">${esc(key)}</div>
+        <div class="k">Model</div><div class="mono">${mdl}</div>
+      </div>
+      <p class="note">CORS is open for browser clients: every response carries <span class="mono">Access-Control-Allow-Origin: *</span> and <span class="mono">OPTIONS</span> preflight is answered.</p>`,
+    },
+    {
+      id: "curl",
+      label: "cURL & Env Vars",
+      body: `<pre>curl ${esc(base)}/v1/chat/completions \\
+  -H "Authorization: Bearer ${esc(key)}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${def}","messages":[{"role":"user","content":"Hello"}]}'</pre>
+      <pre style="margin-top:10px">curl ${esc(base)}/v1/messages \\
+  -H "x-api-key: ${esc(key)}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${def}","max_tokens":256,"messages":[{"role":"user","content":"Hello"}]}'</pre>
+      <pre style="margin-top:10px">export OPENAI_BASE_URL=${esc(base)}/v1
+export OPENAI_API_KEY=${esc(key)}
+export ANTHROPIC_BASE_URL=${esc(base)}
+export ANTHROPIC_AUTH_TOKEN=${esc(key)}</pre>`,
+    },
+  ];
+
+  const tabButtons = panels
+    .map((p, i) => `<button class="${i === 0 ? "on" : ""}" data-tab="${p.id}" onclick="showTab(this)">${esc(p.label)}</button>`)
+    .join("");
+  const tabPanels = panels
+    .map(
+      (p, i) =>
+        `<div class="tabpanel ${i === 0 ? "" : "hidden"}" id="tab-${p.id}"><div class="card" style="position:relative"><button class="sm ghost" style="position:absolute;top:12px;right:12px" onclick="copyPanel('${p.id}')">Copy</button>${p.body}</div></div>`,
+    )
+    .join("");
+
+  const body = `
+<h1>Connect</h1>
+<p class="sub">Point any OpenAI-compatible or Anthropic-compatible harness at this proxy. Pick a model and every snippet below updates.</p>
+
+<div class="toolbar">
+  <label for="modelSel" style="font-size:13px;color:var(--dim);font-weight:600">Model</label>
+  <select id="modelSel" onchange="setModel(this.value)">${opts}</select>
+</div>
+
+<div class="tabs">${tabButtons}</div>
+${tabPanels}
+
+<h2>Endpoints</h2>
+<div class="card" style="padding:8px 8px 4px">
+  <div class="scroll"><table>
+    <thead><tr><th>Path</th><th>What</th></tr></thead>
+    <tbody>
+      <tr><td class="mono">POST /v1/chat/completions</td><td>OpenAI chat, streamed or whole</td></tr>
+      <tr><td class="mono">POST /v1/messages</td><td>Anthropic Messages API, streamed or whole</td></tr>
+      <tr><td class="mono">GET /v1/models</td><td>OpenAI-style model list</td></tr>
+      <tr><td class="mono">GET /health</td><td>service status, version, uptime, account counts</td></tr>
+      <tr><td class="mono">GET /v1/key</td><td>the proxy API key</td></tr>
+      <tr><td class="mono">GET /capacity.json</td><td>capacity and credits as JSON, for scripts</td></tr>
+    </tbody>
+  </table></div>
+</div>
+<p class="note">Loopback callers (<span class="mono">127.0.0.1</span>, <span class="mono">::1</span>) are accepted without the key, so a local client works either way. Anything reaching this machine from another one must send the key in <span class="mono">Authorization: Bearer</span> or <span class="mono">x-api-key</span>. Set <span class="mono">HOST=0.0.0.0</span> to listen on the network, <span class="mono">PORT</span> to change the port.</p>
+
+<details>
+  <summary>How capacity is used</summary>
+  <div class="card">
+    <div class="kv">
+      <div class="k">Per model</div><div>every account has its own allowance for every model, so one model running out does not rest the account</div>
+      <div class="k">Order</div><div>an account with room is tried first; one whose allowance for that model is spent goes last, never out of the pool</div>
+      <div class="k">Stand-in model</div><div>when a model is out everywhere, its free/paid twin from the plan is tried next, then the plan's other zero-credit models</div>
+      <div class="k">Pacing</div><div>at most four requests in flight per account, spaced slightly, so a burst does not trip the meter</div>
+      <div class="k">Brief wait</div><div>if the allowance returns within fifteen seconds, the request waits rather than failing</div>
+      <div class="k">Answer header</div><div class="mono">X-WorkBuddy-Model names the model that answered when it differs from the one requested</div>
+    </div>
+    <p class="note">Environment variables: <span class="mono">WB_TWIN=0</span> turns the stand-in model off, <span class="mono">WB_WAIT_MAX</span> sets the wait budget in milliseconds, <span class="mono">REASONING_FORMAT=tag</span> or a <span class="mono">:think-tag</span> model suffix streams reasoning inside a single <span class="mono">&lt;think&gt;…&lt;/think&gt;</span> block for older harnesses, and <span class="mono">WB_HEARTBEAT_MS</span> tunes the SSE keep-alive interval.</p>
+  </div>
+</details>
+
+<script>
+function showTab(btn){
+  document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('on',b===btn));
+  document.querySelectorAll('.tabpanel').forEach(p=>p.classList.toggle('hidden',p.id!=='tab-'+btn.dataset.tab));
+}
+function setModel(v){
+  document.querySelectorAll('.mdl').forEach(el=>el.textContent=v);
+}
+function copyPanel(id){
+  const el=document.getElementById('tab-'+id);
+  const pre=el.querySelector('pre');
+  cp(pre?pre.textContent:el.querySelector('.card').innerText);
+}
+</script>`;
+
+  return shell("Connect", "/docs", body, { base });
+}
+
+// ---------------------------------------------------------------------------
+// about (standalone page kept for /about)
+// ---------------------------------------------------------------------------
+
 export function renderAbout({ base }) {
   const rows = LINKS.map(
     (l) => `<a class="linkrow" href="${l.href}" target="_blank" rel="noopener noreferrer">
       <span class="linkicon" style="background:${l.color}">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="#fff" aria-hidden="true">${l.icon}</svg>
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="#fff" aria-hidden="true">${l.icon}</svg>
       </span>
       <span class="linktext"><span class="linkname">${esc(l.label)}</span><span class="linkvalue">${esc(l.value)}</span></span>
-      <span class="chev">›</span>
+      <span style="color:var(--faint)">›</span>
     </a>`,
   ).join("");
 
   const body = `
 <h1>About</h1>
-<p class="sub">A local OpenAI-compatible proxy over WorkBuddy AI. It signs in through the browser and keeps the tokens on this machine.</p>
+<p class="sub">A local OpenAI and Anthropic compatible proxy over WorkBuddy AI. It signs in through the browser and keeps the tokens on this machine.</p>
 
 <div class="card">
   <div class="kv">
@@ -185,438 +977,10 @@ export function renderAbout({ base }) {
 
 <h2>Developer</h2>
 <p class="sub">Built by tscsam. Reach out any time.</p>
-<div class="card linkcard">${rows}</div>
+<div class="card">${rows}</div>
 <p class="note" style="text-align:center">Released under the MIT licence.</p>`;
 
-  return shell("About", "/about", body);
-}
-
-// ---------------------------------------------------------------------------
-// dashboard
-// ---------------------------------------------------------------------------
-
-export function renderHome({ base }) {
-  const s = summary();
-  const key = apiKey();
-  const order = orderedAccounts({ includeCooling: true });
-  const primary = s.find((a) => a.primary);
-  const live = s.filter((a) => !a.disabled).length;
-  const spent = s.reduce((n, a) => n + a.out.length, 0);
-  const pool = poolCredits(accounts());
-
-  const status = !s.length
-    ? '<span class="pill bad">no account</span>'
-    : order.length
-      ? '<span class="pill ok">ready</span>'
-      : '<span class="pill warn">all accounts resting</span>';
-
-  // Credit balance: what is left of the plan's base quota and bonus packs,
-  // summed across accounts, exactly as the site's own plans-usage page shows it.
-  const creditLine = (() => {
-    if (!pool.known) return '<span style="color:var(--dim)">not read yet — <a href="/capacity">read it now</a></span>';
-    const pct = pool.total > 0 ? Math.round((pool.remain / pool.total) * 100) : 0;
-    const barColor = pct > 40 ? "var(--ok)" : pct > 15 ? "var(--warn)" : "var(--bad)";
-    return `<span class="mono">${pool.remain.toFixed(2)}</span> of <span class="mono">${pool.total.toFixed(2)}</span> credits left${
-      pool.known < live ? ` <span class="tag">${pool.known} of ${live} accounts read</span>` : ""
-    }<div style="margin-top:7px;height:6px;border-radius:4px;background:rgba(128,128,128,.22);max-width:340px;overflow:hidden"><div style="height:100%;width:${pct}%;background:${barColor}"></div></div>`;
-  })();
-
-  const body = `
-<h1>Dashboard</h1>
-<p class="sub">An OpenAI-compatible endpoint over WorkBuddy AI, signed in through the browser. No API key from WorkBuddy is needed.</p>
-
-<div class="card">
-  <div class="kv">
-    <div class="k">Status</div><div>${status}</div>
-    <div class="k">Accounts</div><div>${s.length}${primary ? ` — primary is <strong>${esc(primary.label)}</strong>` : ""}</div>
-    <div class="k">Selection order</div><div>${
-      order.length
-        ? order.map((a, i) => `<span class="mono">${i + 1}. ${esc(a.label)}</span>`).join(" &nbsp;→&nbsp; ")
-        : '<span style="color:var(--dim)">none</span>'
-    }</div>
-    <div class="k">Fallback</div><div>primary first, then the other accounts in the order added</div>
-    <div class="k">Credits</div><div>${creditLine}</div>
-    <div class="k">Capacity</div><div>${
-      spent
-        ? `${spent} model allowance${spent === 1 ? "" : "s"} spent — <a href="/capacity">see which</a>`
-        : `${live} account${live === 1 ? "" : "s"} with every allowance open`
-    }</div>
-  </div>
-</div>
-
-<h2>Connect a client</h2>
-<div class="card">
-  <div class="kv">
-    <div class="k">Base URL</div><div><code class="copy" onclick="cp(this)">${esc(base)}/v1</code></div>
-    <div class="k">API key</div><div><code class="copy" onclick="cp(this)">${esc(key)}</code></div>
-    <div class="k">Model</div><div><code>deepseek-v4.1-flash</code> — see <a href="/models">all models</a></div>
-  </div>
-  <div class="note">Loopback callers are accepted without the key, so a local client works either way. The key matters for anything reaching this machine from another one.</div>
-</div>
-
-<h2>Quick test</h2>
-<pre>curl ${esc(base)}/v1/chat/completions \\
-  -H "Authorization: Bearer ${esc(key)}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Hello"}]}'</pre>
-
-<h2>Illustrative settings for external tools</h2>
-<div class="card">
-  <div class="kv">
-    <div class="k">ZCode / OpenAI</div><div>provider <code>openai</code>, base URL <code>${esc(base)}/v1</code>, key above</div>
-    <div class="k">Auth header</div><div><code>Authorization: Bearer &lt;key&gt;</code> or <code>x-api-key: &lt;key&gt;</code></div>
-    <div class="k">Streaming</div><div>supported on <code>/v1/chat/completions</code></div>
-  </div>
-</div>
-
-<script>
-function cp(el){navigator.clipboard.writeText(el.textContent.trim());el.style.outline='2px solid var(--ok)';setTimeout(()=>el.style.outline='',700)}
-</script>`;
-
-  return shell("Dashboard", "/", body);
-}
-
-// ---------------------------------------------------------------------------
-// models
-// ---------------------------------------------------------------------------
-
-export function renderModels({ models, base }) {
-  const s = summary();
-  const live = s.filter((a) => !a.disabled).length;
-  const groups = new Map();
-  for (const m of models) {
-    const vendor = m.id.startsWith("glm")
-      ? "GLM"
-      : m.id.startsWith("gpt")
-        ? "OpenAI"
-        : m.id.startsWith("grok")
-          ? "xAI"
-          : m.id.startsWith("gemini")
-            ? "Google"
-            : m.id.startsWith("claude")
-              ? "Anthropic"
-              : m.id.startsWith("deepseek")
-                ? "DeepSeek"
-                : m.id.startsWith("kimi")
-                  ? "Moonshot"
-                  : m.id.startsWith("minimax")
-                    ? "MiniMax"
-                    : m.id.startsWith("step")
-                      ? "StepFun"
-                      : m.id.startsWith("hy")
-                        ? "Hunyuan"
-                        : "WorkBuddy";
-    if (!groups.has(vendor)) groups.set(vendor, []);
-    groups.get(vendor).push(m);
-  }
-
-  const sections = [...groups.entries()]
-    .map(([vendor, list]) => {
-      const rows = list
-        .map(
-          (m) => `<tr data-id="${esc(m.id)}" data-name="${esc(m.name)}">
-        <td class="mono"><span class="copy" title="Click to copy" onclick="cp(this)">${esc(m.id)}</span></td>
-        <td>${esc(m.name)}</td>
-        <td class="mono">${fmtNum(m.context)}</td>
-        <td class="mono">${fmtNum(m.output)}</td>
-        <td>${healthCell(m.id, live)}</td>
-        <td>${m.reasoning ? '<span class="pill dim">thinking</span>' : ""}${isFreeModel(m.id) ? '<span class="tag free">0 credit</span>' : m.free ? '<span class="tag free">free</span>' : ""}</td>
-      </tr>`,
-        )
-        .join("");
-      return `<h2 data-group="${esc(vendor)}">${esc(vendor)} <span class="tag">${list.length}</span></h2>
-      <div class="card" style="padding:14px 6px">
-      <table>
-        <thead><tr><th>Model id</th><th>Name</th><th>Context</th><th>Max out</th><th>Capacity</th><th></th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table></div>`;
-    })
-    .join("");
-
-  const body = `
-<h1>Models</h1>
-<p class="sub">${models.length} models on this plan, read from WorkBuddy's own product config. Use the id in the <code class="inl">model</code> field exactly as written.</p>
-<div class="bar" style="margin-bottom:22px">
-  <input id="q" type="search" placeholder="Filter by id or name…" autocomplete="off"
-    style="flex:1;min-width:220px;background:var(--card);border:1px solid var(--line);color:var(--fg);padding:9px 13px;border-radius:8px;font:inherit;font-size:14px">
-  <a class="btn ghost" href="/models?refresh=1">Refresh from server</a>
-  <a class="btn ghost" href="/v1/models">Raw JSON</a>
-</div>
-${sections || '<div class="empty">No models reported.</div>'}
-<p class="note">Context and output are token counts. "thinking" means the model exposes a reasoning channel. Click a model id to copy it.</p>
-
-<script>
-function cp(el){navigator.clipboard.writeText(el.textContent.trim());el.style.outline='2px solid var(--ok)';setTimeout(()=>el.style.outline='',700)}
-const q=document.getElementById('q');
-q.addEventListener('input',()=>{
-  const t=q.value.trim().toLowerCase();
-  document.querySelectorAll('tbody tr').forEach(tr=>{
-    const hit=!t||tr.dataset.id.toLowerCase().includes(t)||tr.dataset.name.toLowerCase().includes(t);
-    tr.style.display=hit?'':'none';
-  });
-  document.querySelectorAll('h2[data-group]').forEach(h=>{
-    const box=h.nextElementSibling;
-    const any=[...box.querySelectorAll('tbody tr')].some(tr=>tr.style.display!=='none');
-    h.style.display=any?'':'none';box.style.display=any?'':'none';
-  });
-});
-</script>`;
-
-  return shell("Models", "/models", body);
-}
-
-// ---------------------------------------------------------------------------
-// capacity
-// ---------------------------------------------------------------------------
-
-// healthCell shows how many accounts can still serve one model right now.
-function healthCell(model, live) {
-  if (!live) return '<span class="pill dim">no account</span>';
-  const r = modelReport(accounts(), model);
-  if (r.blocked >= live) return '<span class="pill dim">not in plan</span>';
-  if (r.ready === 0) {
-    return `<span class="pill bad">out</span>${r.nextResetAt ? `<div class="note" style="margin:4px 0 0">back ${fmtIn(r.nextResetAt)}</div>` : ""}`;
-  }
-  if (r.ready < live) {
-    return `<span class="pill warn">${r.ready}/${live} left</span>${r.nextResetAt ? `<div class="note" style="margin:4px 0 0">reset ${fmtIn(r.nextResetAt)}</div>` : ""}`;
-  }
-  return `<span class="pill ok">${r.ready}/${live}</span>`;
-}
-
-function fmtIn(ms) {
-  const d = ms - Date.now();
-  if (d <= 0) return "now";
-  const h = Math.floor(d / 3600000);
-  if (h >= 24) return `in ${Math.floor(h / 24)}d ${h % 24}h`;
-  if (h >= 1) return `in ${h}h ${Math.floor((d % 3600000) / 60000)}m`;
-  return `in ${Math.max(1, Math.floor(d / 60000))}m`;
-}
-
-// renderCapacity is the page that answers "which model can I use right now".
-export function renderCapacity({ models, base }) {
-  const s = summary();
-  const live = s.filter((a) => !a.disabled);
-
-  // The credit pools, summed across accounts by the kind the meter reports:
-  // plan_base is the monthly quota, benefit the bonus pack, addon a top-up.
-  const pool = poolCredits(accounts());
-  const byKind = new Map();
-  for (const a of live) {
-    const c = creditInfo(a);
-    if (!c) continue;
-    for (const g of c.groups ?? []) {
-      const cur = byKind.get(g.kind) ?? { name: g.name, total: 0, remain: 0 };
-      cur.total += g.total;
-      cur.remain += g.remain;
-      byKind.set(g.kind, cur);
-    }
-  }
-  const creditCard = pool.known
-    ? `<div class="card">
-  <div class="kv">
-    <div class="k">Credits left</div><div><span class="mono" style="font-size:18px">${pool.remain.toFixed(2)}</span> <span style="color:var(--dim)">of ${pool.total.toFixed(2)} across ${pool.known} account${pool.known === 1 ? "" : "s"}</span></div>
-    ${[...byKind.entries()]
-      .filter(([, g]) => g.total > 0)
-      .map(
-        ([kind, g]) =>
-          `<div class="k">${esc(g.name || kind)}</div><div class="mono">${g.remain.toFixed(2)} <span style="color:var(--dim)">/ ${g.total.toFixed(2)}</span></div>`,
-      )
-      .join("")}
-  </div>
-  <p class="note">Read from WorkBuddy's own meter, the same numbers the plans-usage page shows. Zero-credit models do not touch this balance.</p>
-</div>`
-    : "";
-
-  const accountsBlock = live.length
-    ? `<div class="card" style="padding:16px 6px">
-  <table>
-    <thead><tr><th>Account</th><th>State</th><th>Credits left</th><th>Models out</th><th>Back at</th></tr></thead>
-    <tbody>${live
-      .map((a) => {
-        const state = a.needsLogin
-          ? '<span class="pill bad">needs sign-in</span>'
-          : a.cooling
-            ? `<span class="pill warn">resting ${a.cooldownSeconds}s</span>`
-            : a.creditUntil
-              ? '<span class="pill warn">credits empty</span>'
-              : '<span class="pill ok">ready</span>';
-        const out = a.out.length
-          ? a.out
-              .map(
-                (x) =>
-                  `<span class="mono">${esc(x.model)}</span>${
-                    x.credit ? ' <span class="tag">paid only</span>' : x.blocked ? ' <span class="tag">plan</span>' : ""
-                  }`,
-              )
-              .join("<br>")
-          : '<span style="color:var(--dim)">none</span>';
-        const c = creditInfo(a);
-        const creditCell = c
-          ? `<span class="mono">${c.remain.toFixed(2)}</span> <span style="color:var(--dim)">/ ${c.total.toFixed(2)}</span>${
-              c.plan ? `<div class="note" style="margin:2px 0 0">${esc(c.plan)}</div>` : ""
-            }`
-          : '<span style="color:var(--dim)">—</span>';
-        return `<tr>
-        <td><div style="font-weight:600">${esc(a.label)}${a.primary ? ' <span class="tag primary">primary</span>' : ""}</div></td>
-        <td>${state}</td>
-        <td class="mono">${creditCell}</td>
-        <td>${out}</td>
-        <td class="mono">${a.resetAt ? fmtWhen(a.resetAt) : "—"}</td>
-      </tr>`;
-      })
-      .join("")}</tbody>
-  </table>
-</div>`
-    : '<div class="empty">No account yet. Use “Sign in” to add one.</div>';
-
-  const rows = models
-    .map((m) => {
-      const chain = fallbackChain(m.id).slice(1);
-      return `<tr>
-      <td class="mono"><span class="copy" onclick="cp(this)">${esc(m.id)}</span>${
-        isFreeModel(m.id) ? ' <span class="tag free">0 credit</span>' : ""
-      }</td>
-      <td>${healthCell(m.id, live.length)}</td>
-      <td class="mono">${chain.length ? chain.map((t) => `${esc(t)}${isFreeModel(t) ? ' <span class="tag free">0</span>' : ""}`).join("<br>") : '<span style="color:var(--dim)">—</span>'}</td>
-    </tr>`;
-    })
-    .join("");
-
-  const body = `
-<h1>Capacity</h1>
-<p class="sub">WorkBuddy meters capacity per account and per model. This page shows what is left where, so a request lands on an account that can still answer it.</p>
-
-<h2>Credits</h2>
-${creditCard}
-
-<h2>Accounts</h2>
-${accountsBlock}
-
-<h2>Models</h2>
-<div class="card" style="padding:16px 6px">
-  <table>
-    <thead><tr><th>Model</th><th>Availability</th><th>Tried next when it is out</th></tr></thead>
-    <tbody>${rows}</tbody>
-  </table>
-</div>
-<p class="note">A model marked “out” still appears in the list; the proxy just does not send a request there until its allowance returns. When a model is out on every account, its free/paid twin from the plan is tried, and after that the plan's other zero-credit models, because each of them draws on a separate allowance. The credit figure is read from WorkBuddy's own meter — the same one behind the plans-usage page.</p>
-
-<script>
-function cp(el){navigator.clipboard.writeText(el.textContent.trim());el.style.outline='2px solid var(--ok)';setTimeout(()=>el.style.outline='',700)}
-</script>`;
-
-  return shell("Capacity", "/capacity", body);
-}
-
-// ---------------------------------------------------------------------------
-// accounts
-// ---------------------------------------------------------------------------
-
-export function renderAccounts({ base }) {
-  const s = summary();
-  const order = orderedAccounts({ includeCooling: true });
-  const orderIds = order.map((a) => a.id);
-
-  const rows = s
-    .map((a) => {
-      const state = a.disabled
-        ? '<span class="pill dim">disabled</span>'
-        : a.needsLogin
-          ? '<span class="pill bad">needs sign-in</span>'
-          : a.cooling
-            ? `<span class="pill warn">resting ${a.cooldownSeconds}s</span>`
-            : '<span class="pill ok">ready</span>';
-
-      const position = a.disabled ? "—" : orderIds.indexOf(a.id) + 1;
-
-      const outList = a.out.length
-        ? `<div class="note" style="margin:6px 0 0">out: ${a.out
-            .slice(0, 4)
-            .map((x) => `<span class="mono">${esc(x.model)}</span>`)
-            .join(", ")}${a.out.length > 4 ? ` +${a.out.length - 4}` : ""}</div>`
-        : "";
-
-      return `<tr>
-      <td style="width:34px">${a.primary ? '<span class="tag primary">primary</span>' : `<span style="color:var(--dim)">${position || ""}</span>`}</td>
-      <td>
-        <div style="font-weight:600">${esc(a.label)}</div>
-        <div class="mono" style="color:var(--dim)">${esc(a.uid || "—")}</div>
-      </td>
-      <td>${state}${a.lastError ? `<div class="note" style="margin:5px 0 0;max-width:280px">${esc(a.lastError.slice(0, 120))}</div>` : ""}${outList}</td>
-      <td class="mono">${fmtLeft(a.expires)}</td>
-      <td class="mono">${a.requests || 0}</td>
-      <td>
-        <div class="bar">
-          ${a.primary ? "" : `<button class="sm ghost" onclick="act('/accounts/primary',{id:'${a.id}'})">Make primary</button>`}
-          ${a.cooling || a.needsLogin || a.out.length ? `<button class="sm ghost" onclick="act('/accounts/reset-cooldown',{id:'${a.id}',clearQuota:true})">Reset</button>` : ""}
-          <button class="sm ghost" onclick="act('/accounts/toggle',{id:'${a.id}',disabled:${!a.disabled}})">${a.disabled ? "Enable" : "Disable"}</button>
-          <button class="sm danger" onclick="if(confirm('Remove this account?'))act('/accounts/remove',{id:'${a.id}'})">Remove</button>
-        </div>
-      </td>
-    </tr>`;
-    })
-    .join("");
-
-  const body = `
-<h1>Accounts</h1>
-<p class="sub">Requests go to the primary account first. If it fails, the next account in the list takes the request — never round-robin.</p>
-
-<div class="bar" style="margin-bottom:20px">
-  <a class="btn" href="/login">Add account</a>
-  <span class="note" style="margin:0">Signing in the same account again just refreshes its tokens.</span>
-</div>
-
-<div class="card" style="padding:16px 6px">
-${
-  s.length
-    ? `<table>
-  <thead><tr><th></th><th>Account</th><th>State</th><th>Token life</th><th>Requests</th><th></th></tr></thead>
-  <tbody>${rows}</tbody>
-</table>`
-    : '<div class="empty">No account yet. Use “Add account” to sign in with a browser.</div>'
-}
-</div>
-
-<h2>How the order is chosen</h2>
-<div class="card">
-  <div class="kv">
-    <div class="k">Step 1</div><div>the <strong>primary</strong> account</div>
-    <div class="k">Step 2</div><div>the remaining accounts, oldest first</div>
-    <div class="k">Skip first</div><div>an account whose allowance for the requested model is already spent goes behind the others, not out of the pool</div>
-    <div class="k">On failure</div><div>a spent model is recorded for that model only; a dead token or a dead server rests the whole account</div>
-    <div class="k">Never</div><div>round-robin, load balancing, or random choice</div>
-  </div>
-</div>
-
-<h2>Protecting the allowance</h2>
-<div class="card">
-  <div class="kv">
-    <div class="k">Per model</div><div>every answer reports its own remaining share; a spent model is skipped until its reset time</div>
-    <div class="k">Stand-in model</div><div>when a model is out everywhere, its free or paid twin is used, since it draws on a separate allowance</div>
-    <div class="k">Pacing</div><div>up to four requests per account at a time, with a small gap between them</div>
-    <div class="k">Brief wait</div><div>if capacity returns within fifteen seconds, the request waits instead of failing</div>
-    <div class="k">Ledger</div><div><a href="/capacity">Capacity</a> shows what is out where and when it returns</div>
-  </div>
-</div>
-
-<h2>Token store</h2>
-<div class="card">
-  <div class="kv">
-    <div class="k">File</div><div><code>${esc(storeFile)}</code></div>
-    <div class="k">Permissions</div><div>readable by your user only</div>
-    <div class="k">Renewal</div><div>automatic, before the access token ends</div>
-  </div>
-</div>
-
-<script>
-async function act(path, body){
-  const r = await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  if(r.ok) location.reload(); else alert('Failed: '+r.status);
-}
-setTimeout(()=>location.reload(),30000);
-</script>`;
-
-  return shell("Accounts", "/accounts", body);
+  return shell("About", "", body, { base });
 }
 
 // ---------------------------------------------------------------------------
@@ -632,11 +996,11 @@ export function renderLogin({ url }) {
   <p style="margin-top:0">Open the sign-in page and use your account:</p>
   <a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open WorkBuddy sign-in</a>
   <p class="note">If no window opened, copy this address into a browser:</p>
-  <pre>${esc(url)}</pre>
+  <pre style="margin-top:8px">${esc(url)}</pre>
 </div>
 
 <div class="card" id="st">
-  <div class="bar"><span class="spin"></span><span id="msg">Waiting for you to finish signing in…</span></div>
+  <div style="display:flex;align-items:center;gap:9px"><span class="spin"></span><span id="msg">Waiting for you to finish signing in…</span></div>
 </div>
 
 <p class="note"><a href="/accounts">Back to accounts</a></p>
@@ -654,90 +1018,13 @@ async function tick(){
 tick();
 </script>`;
 
-  return shell("Sign in", "/login", body);
+  return shell("Sign in", "", body);
 }
 
 export function renderLoggedOut({ base }) {
   const body = `
 <h1>Signed out</h1>
 <p class="sub">Nothing was removed: accounts are managed one by one on the accounts page.</p>
-<div class="bar"><a class="btn" href="/accounts">Manage accounts</a><a class="btn ghost" href="/login">Sign in again</a></div>`;
-  return shell("Signed out", "/accounts", body);
-}
-
-// ---------------------------------------------------------------------------
-// setup docs
-// ---------------------------------------------------------------------------
-
-export function renderDocs({ base }) {
-  const key = apiKey();
-  const body = `
-<h1>Setup</h1>
-<p class="sub">Point any OpenAI-compatible client at this proxy.</p>
-
-<div class="card">
-  <div class="kv">
-    <div class="k">Base URL</div><div><code>${esc(base)}/v1</code></div>
-    <div class="k">API key</div><div><code>${esc(key)}</code></div>
-    <div class="k">Model</div><div><code>deepseek-v4.1-flash</code></div>
-  </div>
-</div>
-
-<h2>ZCode custom provider</h2>
-<div class="card">
-  <div class="kv">
-    <div class="k">Provider type</div><div>OpenAI compatible</div>
-    <div class="k">Base URL</div><div><code>${esc(base)}/v1</code></div>
-    <div class="k">API key</div><div><code>${esc(key)}</code></div>
-    <div class="k">Model id</div><div><code>deepseek-v4.1-flash</code></div>
-    <div class="k">Auth header</div><div><code>Authorization: Bearer ${esc(key)}</code></div>
-  </div>
-  <p class="note">Any key works for a local client on this machine. Use the exact key above if the client runs elsewhere and reaches this machine over the network.</p>
-</div>
-
-<h2>Open WebUI</h2>
-<div class="card">
-  <div class="kv">
-    <div class="k">URL</div><div><code>${esc(base)}/v1</code></div>
-    <div class="k">Key</div><div><code>${esc(key)}</code></div>
-  </div>
-</div>
-
-<h2>Environment variables</h2>
-<pre>OPENAI_BASE_URL=${esc(base)}/v1
-OPENAI_API_KEY=${esc(key)}</pre>
-
-<h2>Endpoints</h2>
-<div class="card">
-  <table>
-    <thead><tr><th>Path</th><th>What</th></tr></thead>
-    <tbody>
-      <tr><td class="mono">GET /v1/models</td><td>OpenAI-style model list</td></tr>
-      <tr><td class="mono">POST /v1/chat/completions</td><td>chat, streamed or whole</td></tr>
-      <tr><td class="mono">GET /v1/key</td><td>the proxy API key</td></tr>
-      <tr><td class="mono">GET /health</td><td>health and account count</td></tr>
-      <tr><td class="mono">GET /capacity</td><td>which model still has room on which account</td></tr>
-      <tr><td class="mono">GET /capacity.json</td><td>the same as JSON, for scripts</td></tr>
-    </tbody>
-  </table>
-</div>
-
-<h2>How capacity is used</h2>
-<div class="card">
-  <div class="kv">
-    <div class="k">Per model</div><div>every account has its own allowance for every model, so one model running out does not rest the account</div>
-    <div class="k">Order</div><div>an account with room is tried first; one whose allowance for that model is spent goes last, never out of the pool</div>
-    <div class="k">Stand-in model</div><div>when a model is out everywhere, its free/paid twin from the plan is tried next, then the plan's other zero-credit models</div>
-    <div class="k">Pacing</div><div>at most four requests in flight per account, spaced slightly, so a burst does not trip the meter</div>
-    <div class="k">Brief wait</div><div>if the allowance returns within fifteen seconds, the request waits rather than failing</div>
-    <div class="k">Answer header</div><div><code>X-WorkBuddy-Model</code> names the model that answered when it differs from the one requested</div>
-  </div>
-  <p class="note">Two environment variables tune this: <code>WB_TWIN=0</code> turns the stand-in model off, and <code>WB_WAIT_MAX</code> sets the wait budget in milliseconds.</p>
-</div>
-
-<h2>Run in the background</h2>
-<pre>systemctl --user enable --now workbuddy-proxy</pre>
-<p class="note">The unit file ships in the project folder; copy it to <code>~/.config/systemd/user/</code> first.</p>`;
-
-  return shell("Setup", "/docs", body);
+<div class="toolbar"><a class="btn" href="/accounts">Manage accounts</a><a class="btn ghost" href="/login">Sign in again</a></div>`;
+  return shell("Signed out", "", body, { base });
 }

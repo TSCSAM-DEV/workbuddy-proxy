@@ -17,6 +17,14 @@ whole thing is plain Node.js with the standard library.
 - **OpenAI-compatible surface.** `GET /v1/models` and
   `POST /v1/chat/completions`, streamed or whole, plus a local proxy key for
   clients that run elsewhere.
+- **Anthropic-compatible surface.** `POST /v1/messages`, streamed or whole,
+  with the full event sequence (message_start, content_block_start,
+  thinking_delta / text_delta / input_json_delta, content_block_stop,
+  message_delta, message_stop), so Claude Code and Anthropic SDKs connect
+  directly.
+- **Harness-agnostic.** The proxy decides from the endpoint and the request
+  fields only. Array content, the developer role, consecutive same-role
+  messages and unknown harness parameters are normalised instead of refused.
 - **Function calling passes straight through.** A client declares its own tools
   and the proxy forwards them unchanged, so whatever harness is on top keeps its
   own toolset. Tool calls come back whole or streamed, several per turn, and a
@@ -38,7 +46,7 @@ whole thing is plain Node.js with the standard library.
 Debian and Ubuntu, one command:
 
 ```bash
-sudo apt install ./workbuddy-proxy_1.0.10_all.deb
+sudo apt install ./workbuddy-proxy_1.0.11_all.deb
 ```
 
 Any distribution, with the self-contained installer:
@@ -54,7 +62,7 @@ started, and the panel address is printed.
 
 ### Windows 10 and 11
 
-Unpack `workbuddy-proxy_1.0.10_windows.zip` and run:
+Unpack `workbuddy-proxy_1.0.11_windows.zip` and run:
 
 ```text
 install.cmd
@@ -86,16 +94,21 @@ Model      deepseek-v4.1-flash   (or any id from the Models page)
 | Path | What |
 |---|---|
 | `GET /v1/models` | OpenAI-style model list |
-| `POST /v1/chat/completions` | chat, streamed or whole |
+| `POST /v1/chat/completions` | OpenAI chat, streamed or whole |
+| `POST /v1/messages` | Anthropic Messages API, streamed or whole |
 | `GET /v1/key` | the proxy API key |
-| `GET /health` | health and account count |
-| `GET /capacity` | which model has room on which account |
-| `GET /capacity.json` | the same as JSON |
-| `GET /` | panel |
-| `GET /accounts` | accounts and selection order |
+| `GET /health` | status, version, uptime and account count |
+| `GET /capacity` | redirects to `/models` |
+| `GET /capacity.json` | capacity and credits as JSON |
+| `GET /` | panel overview |
+| `GET /accounts` | accounts, credits and selection order |
 | `GET /models` | model list with capacity |
-| `GET /docs` | client setup |
+| `GET /docs` | connect guide for every harness |
 | `GET /about` | version, licence, developer |
+
+Both API surfaces accept `Authorization: Bearer <key>` and `x-api-key: <key>`.
+Streamed responses carry SSE keep-alive comments while the model is silent, and
+failover happens only before the first byte reaches the client.
 
 ## How capacity is handled
 
@@ -117,6 +130,8 @@ Two environment variables tune this:
 WB_TWIN=0              turn the stand-in model off
 WB_WAIT_MAX=15000      the wait budget in milliseconds
 WB_STREAM_FLUSH_MS=30  merge consecutive same-kind stream deltas for this many milliseconds
+REASONING_FORMAT=tag   wrap the reasoning phase in one <think> block for older harnesses
+WB_HEARTBEAT_MS=15000  SSE keep-alive comment interval while the model is silent
 ```
 
 ## Run from source

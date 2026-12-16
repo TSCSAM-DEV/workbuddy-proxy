@@ -91,9 +91,11 @@ export function errorEvent(err) {
 export function createSseConverter({
   flushMs = DEFAULT_FLUSH_MS,
   model = "",
+  reasoningFormat = "field",
   emit = () => {},
   onUsage = () => {},
 } = {}) {
+  const asTag = reasoningFormat === "tag";
   let buf = "";
   let dataLines = [];
   let pending = null;
@@ -217,6 +219,21 @@ export function createSseConverter({
 
   function pushReasoning(text) {
     if (!text) return;
+    if (asTag) {
+      // old harnesses read only content: the reasoning phase becomes one
+      // <think>...</think> run in the text channel, with the same batching.
+      const wrapped = (active === "reasoning" ? "" : THINK_OPEN) + text;
+      if (active !== "reasoning") {
+        flushPending();
+        active = "reasoning";
+      }
+      const p = ensurePending();
+      p.content += wrapped;
+      p.chars += wrapped.length;
+      if (p.chars >= MAX_PENDING_CHARS) flushPending();
+      else schedule();
+      return;
+    }
     if (active !== "reasoning") {
       flushPending();
       active = "reasoning";
@@ -232,6 +249,13 @@ export function createSseConverter({
     if (!text) return;
     if (active !== "text") {
       flushPending();
+      if (asTag && active === "reasoning") {
+        active = "text";
+        const p = ensurePending();
+        p.content += THINK_CLOSE;
+        p.chars += THINK_CLOSE.length;
+        if (p.chars >= MAX_PENDING_CHARS) flushPending();
+      }
       active = "text";
     }
     const p = ensurePending();
@@ -388,9 +412,19 @@ export function createSseConverter({
     }
   }
 
+  function closeTagIfOpen() {
+    if (asTag && active === "reasoning") {
+      const p = ensurePending();
+      p.content += THINK_CLOSE;
+      p.chars += THINK_CLOSE.length;
+      active = "text";
+    }
+  }
+
   function handleFinish(fr, chunkUsage) {
     if (finishSeen) return;
     flushThink();
+    closeTagIfOpen();
     flushPending();
     finishSeen = true;
     finishReason = fr;
@@ -548,6 +582,7 @@ export function createSseConverter({
     }
     if (closed) return;
     flushThink();
+    closeTagIfOpen();
     flushPending();
     if (!finishSeen) emitFinish(active === "tool" ? "tool_calls" : "stop");
     emitUsageOnly();

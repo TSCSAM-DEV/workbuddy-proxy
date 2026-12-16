@@ -29,6 +29,12 @@ import {
   errorEvent,
 } from "./proxy.js";
 import { modelReport, outModels } from "./quota.js";
+import {
+  toOpenAIRequest,
+  toAnthropicResponse,
+  createAnthropicStream,
+  anthropicError,
+} from "./anthropic.js";
 import { refreshAllCredits, poolCredits, creditInfo } from "./credits.js";
 import {
   renderHome,
@@ -42,6 +48,7 @@ import {
   APP_VERSION,
 } from "./ui.js";
 
+const HEARTBEAT_MS = Number(process.env.WB_HEARTBEAT_MS ?? 15000);
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "127.0.0.1";
 const BASE = `http://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}`;
@@ -217,9 +224,21 @@ async function handleChat(req, res) {
       res.writeHead(200, { ...streamHeaders(), ...CORS, ...served });
       if (!upstream.body) return res.end();
       const reader = upstream.body.getReader();
+      let heartbeat = null;
+      const beat = () => {
+        if (!alive(res)) return;
+        try {
+          res.write(": keep-alive\n\n");
+        } catch {}
+      };
       try {
         for (;;) {
+          // A silent model must not look like a dead socket to a client with
+          // its own idle timer: one SSE comment every 15 s keeps it alive.
+          heartbeat = setTimeout(beat, HEARTBEAT_MS);
           const { done, value } = await reader.read();
+          clearTimeout(heartbeat);
+          heartbeat = null;
           if (done) break;
           if (!alive(res)) {
             // the reader hangs up: stop pulling, tell upstream, and leave
@@ -230,6 +249,7 @@ async function handleChat(req, res) {
           res.write(value);
         }
       } catch (e) {
+        clearTimeout(heartbeat);
         if (!isDisconnect(e) && alive(res)) {
           res.write(errorEvent(e));
           res.write("data: [DONE]\n\n");
@@ -255,6 +275,105 @@ async function handleChat(req, res) {
       return;
     }
     errorResponse(res, e);
+  }
+}
+
+// handleAnthropicMessages is the Anthropic Messages API surface. The request
+// is converted to the OpenAI core, the core runs with the same account pool and
+// failover, and the answer is formatted back into Anthropic events or a message.
+async function handleAnthropicMessages(req, res) {
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (e) {
+    const { status, body: errBody } = anthropicError(e);
+    return sendJson(res, status, errBody);
+  }
+  const wantsStream = body?.stream === true;
+
+  const stop = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) stop.abort();
+  });
+
+  try {
+    const openaiReq = toOpenAIRequest(body);
+    const { res: upstream, model, requested, account } = await chatCompletion(openaiReq, { signal: stop.signal });
+    const served = model !== requested ? { "X-WorkBuddy-Model": model, "X-WorkBuddy-Requested": requested } : {};
+
+    if (wantsStream) {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+        ...CORS,
+        ...served,
+      });
+      if (!upstream.body) return res.end();
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      const encoder = new TextEncoder();
+      const stream = createAnthropicStream({
+        model,
+        emit: (text) => {
+          if (alive(res)) {
+            try {
+              res.write(text);
+            } catch {}
+          }
+        },
+      });
+      let heartbeat = null;
+      const beat = () => {
+        if (!alive(res)) return;
+        try {
+          res.write("event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        } catch {}
+      };
+      try {
+        for (;;) {
+          heartbeat = setTimeout(beat, HEARTBEAT_MS);
+          const { done, value } = await reader.read();
+          clearTimeout(heartbeat);
+          heartbeat = null;
+          if (done) break;
+          if (!alive(res)) {
+            stop.abort();
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          stream.feed(decoder.decode(value, { stream: true }));
+        }
+        stream.feed(decoder.decode());
+        stream.end();
+      } catch (e) {
+        clearTimeout(heartbeat);
+        if (!isDisconnect(e) && alive(res)) {
+          stream.feed(`data: ${JSON.stringify({ error: { message: e.message } })}\n\n`);
+          stream.end();
+        }
+      }
+      if (alive(res)) res.end();
+      return;
+    }
+
+    const whole = await collectStream(upstream, { model });
+    if (model !== requested) whole.workbuddy = { requested, served: model, account: account?.label ?? "" };
+    const out = toAnthropicResponse(whole, { model });
+    if (alive(res)) sendJson(res, 200, out);
+  } catch (e) {
+    if (isDisconnect(e)) return;
+    if (e?.name === "AbortError" || stop.signal.aborted) return;
+    const { status, body: errBody } = anthropicError(e);
+    if (res.headersSent) {
+      if (alive(res)) {
+        res.write(`event: error\ndata: ${JSON.stringify(errBody)}\n\n`);
+        res.end();
+      }
+      return;
+    }
+    sendJson(res, status, errBody);
   }
 }
 
@@ -294,7 +413,8 @@ const server = createServer(async (req, res) => {
   try {
     // ---- pages ----
     if (method === "GET" && (path === "/" || path === "/index.html")) {
-      return sendHtml(res, 200, renderHome({ base: BASE }));
+      const models = await listModels().catch(() => []);
+      return sendHtml(res, 200, renderHome({ base: BASE, models }));
     }
     if (method === "GET" && path === "/models") {
       const models = await listModels({ force: url.searchParams.get("refresh") === "1" });
@@ -304,15 +424,13 @@ const server = createServer(async (req, res) => {
       return sendHtml(res, 200, renderAccounts({ base: BASE }));
     }
     if (method === "GET" && path === "/capacity") {
-      const models = await listModels();
-      // the page shows the credit balance, so read the meter before rendering;
-      // a failure just leaves the previous snapshot on screen
-      await refreshAllCredits(accounts()).catch(() => {});
-      saveStore(getStore());
-      return sendHtml(res, 200, renderCapacity({ models, base: BASE }));
+      // the capacity view now lives inside the Models tab; keep the old link
+      // alive with a clean redirect instead of a 404
+      return redirect(res, "/models");
     }
     if (method === "GET" && path === "/docs") {
-      return sendHtml(res, 200, renderDocs({ base: BASE }));
+      const models = await listModels().catch(() => []);
+      return sendHtml(res, 200, renderDocs({ base: BASE, models }));
     }
     if (method === "GET" && path === "/about") {
       return sendHtml(res, 200, renderAbout({ base: BASE }));
@@ -322,6 +440,8 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 200, {
         status: "ok",
         service: "workbuddy-proxy",
+        version: APP_VERSION,
+        uptime: Math.round(process.uptime()),
         accounts: s.length,
         usable: s.filter((a) => !a.disabled && !a.needsLogin && !a.cooling).length,
         baseUrl: `${BASE}/v1`,
@@ -421,6 +541,12 @@ const server = createServer(async (req, res) => {
         return sendJson(res, 401, { error: { message: "invalid proxy API key", type: "authentication_error" } });
       }
       return await handleChat(req, res);
+    }
+    if (method === "POST" && (path === "/v1/messages" || path === "/messages")) {
+      if (!authorized(req)) {
+        return sendJson(res, 401, { type: "error", error: { type: "authentication_error", message: "invalid proxy API key" } });
+      }
+      return await handleAnthropicMessages(req, res);
     }
     if (method === "GET" && path === "/v1/key") {
       return sendJson(res, 200, { apiKey: apiKey() });

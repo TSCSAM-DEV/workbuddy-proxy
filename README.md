@@ -2,9 +2,11 @@
 
 WorkBuddy AI
 
-این پروژه یک سرور محلی است که سرویس ابری مذکور را با رابط استاندارد زیر در دسترس قرار می‌دهد.
+این پروژه یک سرور محلی است که سرویس ابری مذکور را با دو رابط استاندارد در دسترس قرار می‌دهد.
 
-OpenAI API
+OpenAI Chat Completions
+
+Anthropic Messages
 
 روی لینوکس و ویندوز ۱۰ و ۱۱ کار می‌کند.
 
@@ -47,7 +49,7 @@ node -v
 سه راه وجود دارد. بسته دبیان ساده‌ترین راه روی اوبونتو و دبیان است.
 
 ```bash
-sudo apt install ./workbuddy-proxy_1.0.10_all.deb
+sudo apt install ./workbuddy-proxy_1.0.11_all.deb
 ```
 
 فایل نصبی مستقل برای هر توزیع لینوکسی از قدیمی تا جدید است و همه سورس داخل همان یک فایل قرار دارد.
@@ -96,7 +98,7 @@ INSTALL.md
 فایل زیر را دانلود و از حالت فشرده خارج کنید.
 
 ```text
-workbuddy-proxy_1.0.10_windows.zip
+workbuddy-proxy_1.0.11_windows.zip
 ```
 
 سپس فایل زیر را اجرا کنید. برای نصب روی کل سیستم، روی آن راست‌کلیک کنید و اجرای با دسترسی مدیر را انتخاب کنید.
@@ -283,9 +285,15 @@ X-WorkBuddy-Model
 WB_TWIN=0
 WB_WAIT_MAX=15000
 WB_STREAM_FLUSH_MS=30
+REASONING_FORMAT=tag
+WB_HEARTBEAT_MS=15000
 ```
 
-مقدار اول مدل همتا را خاموش می‌کند و مقدار دوم سقف صبر به میلی‌ثانیه است.
+مقدار اول مدل همتا را خاموش می‌کند و مقدار دوم سقف صبر به میلی‌ثانیه است. مقدار سوم پنجره ادغام چانک‌های هم‌نوع است. مقدار چهارم بخش تفکر را برای کلاینت‌های قدیمی داخل یک بلوک تک تگ می‌فرستد و مقدار پنجم فاصله پیام نگه‌دارنده استریم است. پسوند مدل نیز همین حالت تگ را برای یک درخواست فعال می‌کند.
+
+```text
+hy4flash-free:think-tag
+```
 
 وضعیت ظرفیت و موجودی اعتبار از خط فرمان هم خوانده می‌شود.
 
@@ -327,6 +335,22 @@ API Key:  wbp-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 Model:    deepseek-v4.1-flash
 ```
 
+برای کلاینت‌های سازگار با Anthropic، از مسیر زیر استفاده کنید.
+
+```text
+POST /v1/messages
+Base URL: http://127.0.0.1:3000
+API Key:  wbp-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+Model:    deepseek-v4.1-flash
+```
+
+هر دو مسیر از حالت استریم و غیراستریم پشتیبانی می‌کنند و هر دو سربرگ احراز هویت پذیرفته می‌شود.
+
+```text
+Authorization: Bearer <key>
+x-api-key: <key>
+```
+
 این پروژه با کلاینت‌های زیر آزموده شده است.
 
 ```text
@@ -335,6 +359,17 @@ Cline
 Continue.dev
 Cherry Studio
 ZCode (custom provider)
+Claude Code (Anthropic Messages)
+```
+
+### نقشه مسیرها
+
+```text
+GET  /v1/models            فهرست مدل‌های پلن
+POST /v1/chat/completions  گفتگوی OpenAI
+POST /v1/messages          گفتگوی Anthropic
+GET  /health               وضعیت، نسخه، زمان فعالیت و تعداد حساب‌ها
+GET  /v1/key               کلید پروکسی
 ```
 
 ## نه - اجرای خودکار در پس‌زمینه
@@ -529,6 +564,8 @@ src/pool.js                  انتخاب حساب با اولویت و فال�
 src/quota.js                 دفتر ظرفیت هر حساب و هر مدل
 src/credits.js               خواندن موجودی اعتبار از سرویس اصلی
 src/proxy.js                 تبدیل درخواست‌ها، مدل‌ها و استریم
+src/sse.js                   مبدل وضعیت‌دار استریم
+src/anthropic.js             آداپتور Anthropic Messages
 src/ui.js                    صفحات پنل
 install.sh                   اسکریپت نصب خودکار برای لینوکس
 build-installer.sh           ساخت فایل تک‌فایلی نصبی

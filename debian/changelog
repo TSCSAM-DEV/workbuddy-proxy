@@ -1,3 +1,40 @@
+workbuddy-proxy (1.0.11) stable; urgency=medium
+
+  * Harness-agnostic core: the proxy decides from the endpoint and the request
+    fields only, never by guessing the client. POST /v1/messages now speaks the
+    Anthropic Messages API (streamed and whole) through a layered adapter
+    (src/anthropic.js): request conversion (system blocks, tool_use/tool_result,
+    images reduced, thinking history dropped, tool_choice mapping) and output
+    formatting with the full event sequence message_start, content_block_start,
+    thinking_delta / text_delta / input_json_delta, content_block_stop,
+    message_delta, message_stop, plus ping keep-alives.
+  * Input normalization: array content accepted on every role, developer role
+    mapped to system, consecutive same-role messages merged, unknown harness
+    parameters (store, metadata, parallel_tool_calls, reasoning_effort,
+    stream_options, …) dropped instead of refused, max_output_tokens mapped to
+    max_tokens, stream:false fully supported for title/compact/background work.
+  * Reasoning format switch: REASONING_FORMAT=field|tag (default field) and a
+    per-request ":think-tag" model suffix wrap the reasoning phase in one
+    <think>…</think> run for older harnesses without changing the default.
+  * Streaming: SSE heartbeat comments every 15 s (WB_HEARTBEAT_MS) while the
+    model is silent, anti-buffering headers on every stream, failover only
+    before the first byte reaches the client, 64 MB body limit unchanged.
+  * /health now reports version and uptime; CORS preflight and x-api-key +
+    Bearer both accepted on the Anthropic route.
+  * Panel redesigned light-first with four tabs (Overview, Accounts, Models,
+    Connect): KPI cards, Quick connect with Show/Copy and a live Test
+    connection button, numbered failover chips, unified Accounts table with
+    parsed error labels and credit bars, Models search/filters/raw JSON,
+    Connect snippets for ZCode, Claude Code, Cursor/Cline/Roo, OpenCode/Aider,
+    Open WebUI and cURL with a model selector that updates every snippet.
+    /capacity redirects to /models; /about stays and also opens as a modal
+    from the version chip; light/dark toggle in the header.
+  * Add test/harness-core.mjs (input normalization, Anthropic request/response
+    and streaming events, reasoning format, panel rendering and error parsing)
+    and run it from build-deb.sh --test.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Wed, 16 Dec 2026 11:20:00 +0330
+
 workbuddy-proxy (1.0.10) stable; urgency=medium
 
   * The SSE converter is now a state machine in src/sse.js: one block per

@@ -38,7 +38,26 @@ const MIN_GAP_MS = 120;
 let store = null;
 const renewing = new Map();
 const gates = new Map();
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const e = new Error("request cancelled");
+      e.name = "AbortError";
+      return reject(e);
+    }
+    let timer = null;
+    const onAbort = () => {
+      clearTimeout(timer);
+      const e = new Error("request cancelled");
+      e.name = "AbortError";
+      reject(e);
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 
 export function getStore() {
   if (!store) store = loadStore();
@@ -242,18 +261,47 @@ function ok(a) {
 
 // acquire waits for a request slot on one account. The release function must
 // be called when the upstream call has finished, whatever the outcome.
-async function acquire(a) {
+async function acquire(a, signal) {
   let g = gates.get(a.id);
   if (!g) {
     g = { active: 0, last: 0, queue: [] };
     gates.set(a.id, g);
   }
   while (g.active >= MAX_INFLIGHT) {
-    await new Promise((resolve) => g.queue.push(resolve));
+    // a cancel must not leave this request queued for a slot nobody will use
+    await new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const e = new Error("request cancelled");
+        e.name = "AbortError";
+        return reject(e);
+      }
+      const wake = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        const at = g.queue.indexOf(wake);
+        if (at !== -1) g.queue.splice(at, 1);
+        const e = new Error("request cancelled");
+        e.name = "AbortError";
+        reject(e);
+      };
+      g.queue.push(wake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
   g.active += 1;
   const wait = g.last + MIN_GAP_MS - Date.now();
-  if (wait > 0) await sleep(wait);
+  if (wait > 0) {
+    try {
+      await sleep(wait, signal);
+    } catch (e) {
+      g.active = Math.max(0, g.active - 1);
+      const next = g.queue.shift();
+      if (next) next();
+      throw e;
+    }
+  }
   g.last = Date.now();
   return () => {
     g.active = Math.max(0, g.active - 1);
@@ -322,7 +370,7 @@ export async function candidates({ model = "" } = {}) {
 //
 // Pass `model` so a model-level allowance failure is recorded against that
 // model on that account instead of resting the whole account.
-export async function runWithFallback(fn, { onAttempt, model = "" } = {}) {
+export async function runWithFallback(fn, { onAttempt, model = "", signal } = {}) {
   const list = await candidates({ model });
   if (!list.length) {
     throw new WBError("no usable account; open /login and sign in", 0, 401);
@@ -339,7 +387,12 @@ export async function runWithFallback(fn, { onAttempt, model = "" } = {}) {
     for (;;) {
       let release = () => {};
       try {
-        release = await acquire(a);
+        if (signal?.aborted) {
+          const e = new Error("request cancelled");
+          e.name = "AbortError";
+          throw e;
+        }
+        release = await acquire(a, signal);
         onAttempt?.(a);
         const result = await fn(a);
         a.requests = (a.requests || 0) + 1;
@@ -353,7 +406,7 @@ export async function runWithFallback(fn, { onAttempt, model = "" } = {}) {
         // The caller hung up, or its own deadline passed. That says nothing
         // about the account, so it is not put on a cooldown: a closed tab must
         // not take a healthy account out of service for a minute.
-        if (e?.name === "AbortError") throw e;
+        if (e?.name === "AbortError" || signal?.aborted) throw e;
 
         // The model itself is unusable: trying every account would only produce
         // the same answer, so this stops here.
@@ -414,7 +467,7 @@ export async function runWithFallback(fn, { onAttempt, model = "" } = {}) {
         if (transportGone && !stalled && !retried.has(a.id)) {
           retried.add(a.id);
           cool(a, 0, e?.message);
-          await sleep(350 + Math.floor(Math.random() * 450));
+          await sleep(350 + Math.floor(Math.random() * 450), signal);
           continue;
         }
 

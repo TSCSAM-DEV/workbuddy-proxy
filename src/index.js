@@ -26,6 +26,7 @@ import {
   collectStream,
   streamHeaders,
   orderPreview,
+  errorEvent,
 } from "./proxy.js";
 import { modelReport, outModels } from "./quota.js";
 import { refreshAllCredits, poolCredits, creditInfo } from "./credits.js";
@@ -123,10 +124,18 @@ function errorResponse(res, err) {
   const message = isTransportError(err) && !err?.status
     ? `WorkBuddy could not be reached: ${err?.message || err}`
     : err?.message || String(err);
+  const type =
+    status === 401 || status === 403
+      ? "authentication_error"
+      : status === 429
+        ? "rate_limit_error"
+        : status >= 500
+          ? "server_error"
+          : "invalid_request_error";
   sendJson(res, status, {
     error: {
       message,
-      type: status === 401 ? "authentication_error" : status >= 500 ? "server_error" : "invalid_request_error",
+      type,
       code: err?.code || null,
     },
   });
@@ -222,7 +231,8 @@ async function handleChat(req, res) {
         }
       } catch (e) {
         if (!isDisconnect(e) && alive(res)) {
-          res.write(`data: ${JSON.stringify({ error: { message: e.message } })}\n\n`);
+          res.write(errorEvent(e));
+          res.write("data: [DONE]\n\n");
         }
       }
       if (alive(res)) res.end();
@@ -237,7 +247,10 @@ async function handleChat(req, res) {
     // one only fails again on the closed socket.
     if (e?.name === "AbortError" || stop.signal.aborted) return;
     if (res.headersSent) {
-      if (alive(res)) res.write(`data: ${JSON.stringify({ error: { message: e.message } })}\n\n`);
+      if (alive(res)) {
+        res.write(errorEvent(e));
+        res.write("data: [DONE]\n\n");
+      }
       if (alive(res)) res.end();
       return;
     }

@@ -1,9 +1,11 @@
 // src/proxy.js — OpenAI-compatible surface over WorkBuddy AI's chat API.
 
 import { createHash, randomBytes } from "node:crypto";
+import { createSseConverter, errorEvent, sanitizeChunk } from "./sse.js";
 import { SITE, WBError, domainOf, enterpriseHeaders } from "./auth.js";
 import { refreshCredits, spendCredits } from "./credits.js";
 import { runWithFallback, orderedAccounts, outFor, persist } from "./pool.js";
+export { sanitizeChunk, errorEvent } from "./sse.js";
 import {
   setPairs,
   setPromotions,
@@ -465,7 +467,28 @@ function firstByteBudget(body) {
 // budget on each of a dozen combinations.
 const CHAIN_MAX_MS = Number(process.env.WB_CHAIN_MAX_MS ?? 8 * 60 * 1000);
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const abortError = () => {
+  const e = new Error("request cancelled");
+  e.name = "AbortError";
+  return e;
+};
+
+// sleep waits, but a client cancel ends the wait at once instead of holding the
+// request (and its upstream slot) for the rest of the interval.
+const sleep = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    let timer = null;
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 
 function parseError(text, res) {
   let msg = String(text || "").slice(0, 400);
@@ -487,66 +510,24 @@ function parseError(text, res) {
   return err;
 }
 
-// Upstream sends the full delta shape on every chunk: empty strings for
-// content and refusal, null function_call/extra_fields, and an empty
-// tool_calls array. A standard OpenAI stream parser reads `tool_calls != null`
-// as "a tool call started" and closes the open reasoning block; the next
-// reasoning chunk opens a new one, so one answer becomes one reasoning block
-// per token. Drop the empty placeholders and forward only fields with data.
-export function sanitizeChunk(j) {
-  if (!j || typeof j !== "object" || !Array.isArray(j.choices)) return j;
-  for (const c of j.choices) {
-    if (!c || typeof c !== "object") continue;
-    if (c.finish_reason === "") c.finish_reason = null;
-    const d = c.delta;
-    if (!d || typeof d !== "object") continue;
-    if (Array.isArray(d.tool_calls) && d.tool_calls.length === 0) delete d.tool_calls;
-    if (d.content === "") delete d.content;
-    if (d.reasoning_content === "") delete d.reasoning_content;
-    if (d.reasoning === "") delete d.reasoning;
-    if (d.refusal === "") delete d.refusal;
-    if (d.extra_fields === null) delete d.extra_fields;
-    if (
-      d.function_call === null ||
-      (d.function_call &&
-        typeof d.function_call === "object" &&
-        !d.function_call.name &&
-        !d.function_call.arguments)
-    ) {
-      delete d.function_call;
-    }
-  }
-  return j;
-}
-
 // recordUsage reads the SSE stream on its way through and keeps the ledger
-// current: the last chunk carries usage.quota and usage.credit. It also
-// rewrites each chunk with sanitizeChunk so empty placeholders do not split a
-// client's reasoning block.
+// current: the last chunk carries usage.quota and usage.credit. Every frame is
+// also rebuilt by the converter in sse.js, so the client receives clean chunks:
+// one block per output kind, a constant id and model, no empty placeholders,
+// tool arguments in order, and exactly one finish and one [DONE].
 function recordUsage(upstream, account, model) {
   if (!upstream.body) return upstream;
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let buf = "";
   let usage = null;
-
-  const handleLine = (line) => {
-    const s = line.trim();
-    if (!s.startsWith("data:")) return line;
-    const d = s.slice(5).trim();
-    if (!d || d === "[DONE]") return line;
-    try {
-      const j = JSON.parse(d);
-      if (j.usage) usage = j.usage;
-      sanitizeChunk(j);
-      return `data: ${JSON.stringify(j)}`;
-    } catch {
-      return line;
-    }
-  };
+  let settled = false;
+  let cancelled = false;
+  let ctrl = null;
 
   const settle = () => {
+    if (settled) return;
+    settled = true;
     if (!usage) return;
     try {
       // clear a stale mark first, then write what this answer just reported —
@@ -559,40 +540,69 @@ function recordUsage(upstream, account, model) {
     } catch {}
   };
 
+  const conv = createSseConverter({
+    model,
+    emit: (text) => {
+      if (!ctrl || cancelled) return;
+      try {
+        ctrl.enqueue(encoder.encode(text));
+      } catch {}
+    },
+    onUsage: (u) => {
+      usage = u;
+    },
+  });
+
   const body = new ReadableStream({
+    start(controller) {
+      ctrl = controller;
+    },
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
+        if (cancelled) return;
         if (done) {
-          buf += decoder.decode();
-          const tail = buf ? handleLine(buf.replace(/\r$/, "")) + "\n" : "";
-          buf = "";
-          if (tail) controller.enqueue(encoder.encode(tail));
+          conv.feed(decoder.decode());
+          conv.end();
           settle();
-          controller.close();
+          try {
+            controller.close();
+          } catch {}
           return;
         }
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop() ?? "";
-        if (!lines.length) return;
-        const out = lines.map((l) => handleLine(l.replace(/\r$/, "")) + "\n").join("");
-        controller.enqueue(encoder.encode(out));
+        conv.feed(decoder.decode(value, { stream: true }));
       } catch (e) {
+        if (cancelled) {
+          settle();
+          return;
+        }
+        // A client abort writes nothing; any other failure becomes one
+        // standard error frame followed by [DONE], so the client never hangs
+        // on a half-open stream and never reads a raw text error.
+        if (e?.name === "AbortError") conv.abort();
+        else conv.error(e);
         settle();
-        controller.error(e);
+        try {
+          controller.close();
+        } catch {}
       }
     },
     cancel(reason) {
+      cancelled = true;
+      conv.abort();
       settle();
       return reader.cancel(reason).catch(() => {});
     },
   });
 
+  const headers = new Headers(upstream.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  headers.set("content-type", "text/event-stream; charset=utf-8");
   return new Response(body, {
     status: upstream.status,
     statusText: upstream.statusText,
-    headers: upstream.headers,
+    headers,
   });
 }
 
@@ -667,6 +677,7 @@ export async function chatCompletion(rawBody, { signal } = {}) {
     let err = null;
     let waited = false;
     for (let round = 0; round < 3; round++) {
+      if (signal?.aborted) throw abortError();
       // On the last model there is nothing else to try. When the ledger says
       // every account is out but the first allowance returns within the wait
       // budget, sleeping is cheaper than handing the client a 429 it has to
@@ -676,7 +687,7 @@ export async function chatCompletion(rawBody, { signal } = {}) {
         const late = known.until - Date.now();
         if (known.all && late > 0 && late <= WAIT_MAX_MS) {
           waited = true;
-          await sleep(late + 250);
+          await sleep(late + 250, signal);
         }
       }
 
@@ -704,21 +715,40 @@ export async function chatCompletion(rawBody, { signal } = {}) {
             };
             const deadline = setTimeout(stall, budgetFor(attempt));
             const guard = signal ? AbortSignal.any([signal, first.signal]) : first.signal;
-            const total = AbortSignal.timeout(20 * 60 * 1000);
+            // The 20-minute backstop covers connect and headers only. It is
+            // cleared the moment the answer starts, so a long but healthy
+            // stream is never cut in the middle of its answer.
+            const total = new AbortController();
+            const totalTimer = setTimeout(() => {
+              const why = new Error("upstream did not answer in time");
+              why.name = "TimeoutError";
+              total.abort(why);
+            }, 20 * 60 * 1000);
+            totalTimer.unref?.();
             try {
               const res = await fetch(chatUrl(), {
                 method: "POST",
                 headers: chatHeaders(a, ids),
                 body: JSON.stringify(attempt),
-                signal: AbortSignal.any([guard, total]),
+                signal: AbortSignal.any([guard, total.signal]),
               });
               if (!res.ok) throw parseError(await res.text().catch(() => ""), res);
+              // A 200 with a JSON body is an error envelope, not a stream: it
+              // must be translated like any other upstream failure instead of
+              // being fed to the SSE parser, which would end in an empty answer.
+              const ct = String(res.headers.get("content-type") || "").toLowerCase();
+              if (ct.includes("application/json")) {
+                const err = parseError(await res.text().catch(() => ""), res);
+                err.status = 502;
+                throw err;
+              }
               return { res, account: a };
             } finally {
               clearTimeout(deadline);
+              clearTimeout(totalTimer);
             }
           },
-          { model },
+          { model, signal },
         );
         return {
           res: recordUsage(result.res, result.account, model),
@@ -763,7 +793,7 @@ export async function chatCompletion(rawBody, { signal } = {}) {
           const late = waitUntil - Date.now();
           if (late > 0 && late <= WAIT_MAX_MS) {
             waited = true;
-            await sleep(late + 250);
+            await sleep(late + 250, signal);
             continue;
           }
         }
@@ -820,9 +850,19 @@ export async function collectStream(res, { model: echo = "" } = {}) {
     if (!s.startsWith("data:")) continue;
     const data = s.slice(5).trim();
     if (!data || data === "[DONE]") continue;
+    let j;
     try {
-      handle(JSON.parse(data));
-    } catch {}
+      j = JSON.parse(data);
+    } catch {
+      continue;
+    }
+    if (j?.error) {
+      // an upstream failure in the middle of the answer must not be returned
+      // as a quietly truncated success
+      const err = new WBError(j.error.message || "upstream error", j.error.code ?? 0, Number(j.error.status) || 502, true);
+      throw err;
+    }
+    handle(j);
   }
 
   const message = { role, content: content || null };

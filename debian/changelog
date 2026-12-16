@@ -1,3 +1,29 @@
+workbuddy-proxy (1.0.10) stable; urgency=medium
+
+  * The SSE converter is now a state machine in src/sse.js: one block per
+    output kind (reasoning, text, tool call) on a constant index, one constant
+    id/model/created for the whole response, no empty placeholders, tool
+    arguments concatenated in order with a stable index per call id, <think>
+    tags split across chunk boundaries routed to reasoning_content, exactly one
+    finish_reason and one [DONE] at the end, and a standard error frame followed
+    by [DONE] when upstream fails mid-stream. A missing finish_reason or [DONE]
+    is synthesised when upstream closes early. Consecutive same-kind deltas are
+    merged over a 30 ms window (WB_STREAM_FLUSH_MS) and flushed at once on a
+    kind change, on finish, and on end.
+  * Client cancel now reaches the upstream call: the abort signal is passed
+    through runWithFallback, the per-account gate wait and the retry sleep, so a
+    cancelled request stops at once instead of holding an account slot. The
+    20-minute backstop now covers connect and headers only and is cleared when
+    the answer starts, so a long healthy stream is not cut. A 200 JSON body
+    from upstream is translated as an error instead of being parsed as SSE, and
+    collectStream raises an upstream error frame instead of returning a quietly
+    truncated answer.
+  * Add test/sse-stream.mjs (54 checks over block state, identity, tool JSON,
+    think tags, clean end, errors, abort, batching and byte-at-a-time framing)
+    and run it from build-deb.sh --test.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Wed, 16 Dec 2026 09:15:00 +0330
+
 workbuddy-proxy (1.0.9) stable; urgency=medium
 
   * Reasoning streamed to a client no longer becomes one reasoning block per

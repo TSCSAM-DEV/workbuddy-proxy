@@ -38,7 +38,7 @@ whole thing is plain Node.js with the standard library.
 Debian and Ubuntu, one command:
 
 ```bash
-sudo apt install ./workbuddy-proxy_1.0.9_all.deb
+sudo apt install ./workbuddy-proxy_1.0.10_all.deb
 ```
 
 Any distribution, with the self-contained installer:
@@ -54,7 +54,7 @@ started, and the panel address is printed.
 
 ### Windows 10 and 11
 
-Unpack `workbuddy-proxy_1.0.9_windows.zip` and run:
+Unpack `workbuddy-proxy_1.0.10_windows.zip` and run:
 
 ```text
 install.cmd
@@ -114,8 +114,9 @@ and per model, so:
 Two environment variables tune this:
 
 ```text
-WB_TWIN=0          turn the stand-in model off
-WB_WAIT_MAX=15000  the wait budget in milliseconds
+WB_TWIN=0              turn the stand-in model off
+WB_WAIT_MAX=15000      the wait budget in milliseconds
+WB_STREAM_FLUSH_MS=30  merge consecutive same-kind stream deltas for this many milliseconds
 ```
 
 ## Run from source

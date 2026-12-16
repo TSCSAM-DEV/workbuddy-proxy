@@ -237,5 +237,18 @@ if [ "${1:-}" = "--test" ]; then
   fi
   rm -rf "$RSTMP"
 
+  # The full SSE converter contract: block state machine, constant identity,
+  # tool argument assembly, clean finish, abort and error frames.
+  echo
+  echo "==> checking the sse converter"
+  SSTMP="$(mktemp -d)"
+  if HOME="$SSTMP" node "$HERE/test/sse-stream.mjs" >"$SSTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$SSTMP/out.log"
+  else
+    sed 's/^/  /' "$SSTMP/out.log"
+    echo "  the sse converter FAILED"; rm -rf "$SSTMP"; exit 1
+  fi
+  rm -rf "$SSTMP"
+
   echo "  all checks passed"
 fi

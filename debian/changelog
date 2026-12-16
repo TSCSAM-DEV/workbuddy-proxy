@@ -1,3 +1,21 @@
+workbuddy-proxy (1.0.9) stable; urgency=medium
+
+  * Reasoning streamed to a client no longer becomes one reasoning block per
+    token. Upstream sends the full delta shape on every chunk: empty content
+    and refusal strings, null function_call/extra_fields, and an empty
+    tool_calls array. A standard OpenAI stream parser reads a non-null
+    tool_calls as the start of a tool call and closes the open reasoning block;
+    the next reasoning chunk then opens a new block, so one answer was stored
+    as thousands of reasoning rows with incrementing blockIndex (ZCode showed
+    9678 rows for a single turn). The proxy now drops the empty placeholders
+    and empty finish_reason strings while passing the stream through, keeping
+    the chunk id, usage, real content and real tool calls unchanged.
+  * Add test/reasoning-stream.mjs (unit shape checks, a client-parser
+    simulation, and an end-to-end stream through chatCompletion) and run it
+    from build-deb.sh --test.
+
+ -- tscsam <https://github.com/TSCSAM-DEV>  Wed, 16 Dec 2026 06:39:04 +0330
+
 workbuddy-proxy (1.0.8) stable; urgency=medium
 
   * A project-sized prompt without max_tokens can make the service spend many

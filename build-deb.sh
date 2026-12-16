@@ -224,5 +224,18 @@ if [ "${1:-}" = "--test" ]; then
   fi
   rm -rf "$CDTMP"
 
+  # Reasoning chunks must not carry empty placeholders that make a client close
+  # and reopen its reasoning block on every token.
+  echo
+  echo "==> checking the reasoning stream"
+  RSTMP="$(mktemp -d)"
+  if HOME="$RSTMP" node "$HERE/test/reasoning-stream.mjs" >"$RSTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$RSTMP/out.log"
+  else
+    sed 's/^/  /' "$RSTMP/out.log"
+    echo "  the reasoning stream FAILED"; rm -rf "$RSTMP"; exit 1
+  fi
+  rm -rf "$RSTMP"
+
   echo "  all checks passed"
 fi

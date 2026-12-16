@@ -487,28 +487,62 @@ function parseError(text, res) {
   return err;
 }
 
+// Upstream sends the full delta shape on every chunk: empty strings for
+// content and refusal, null function_call/extra_fields, and an empty
+// tool_calls array. A standard OpenAI stream parser reads `tool_calls != null`
+// as "a tool call started" and closes the open reasoning block; the next
+// reasoning chunk opens a new one, so one answer becomes one reasoning block
+// per token. Drop the empty placeholders and forward only fields with data.
+export function sanitizeChunk(j) {
+  if (!j || typeof j !== "object" || !Array.isArray(j.choices)) return j;
+  for (const c of j.choices) {
+    if (!c || typeof c !== "object") continue;
+    if (c.finish_reason === "") c.finish_reason = null;
+    const d = c.delta;
+    if (!d || typeof d !== "object") continue;
+    if (Array.isArray(d.tool_calls) && d.tool_calls.length === 0) delete d.tool_calls;
+    if (d.content === "") delete d.content;
+    if (d.reasoning_content === "") delete d.reasoning_content;
+    if (d.reasoning === "") delete d.reasoning;
+    if (d.refusal === "") delete d.refusal;
+    if (d.extra_fields === null) delete d.extra_fields;
+    if (
+      d.function_call === null ||
+      (d.function_call &&
+        typeof d.function_call === "object" &&
+        !d.function_call.name &&
+        !d.function_call.arguments)
+    ) {
+      delete d.function_call;
+    }
+  }
+  return j;
+}
+
 // recordUsage reads the SSE stream on its way through and keeps the ledger
-// current: the last chunk carries usage.quota and usage.credit.
+// current: the last chunk carries usage.quota and usage.credit. It also
+// rewrites each chunk with sanitizeChunk so empty placeholders do not split a
+// client's reasoning block.
 function recordUsage(upstream, account, model) {
   if (!upstream.body) return upstream;
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
   let buf = "";
   let usage = null;
 
-  const scan = (chunk, flush) => {
-    buf += decoder.decode(chunk, { stream: !flush });
-    const lines = buf.split("\n");
-    buf = flush ? "" : (lines.pop() ?? "");
-    for (const line of lines) {
-      const s = line.trim();
-      if (!s.startsWith("data:")) continue;
-      const d = s.slice(5).trim();
-      if (!d || d === "[DONE]") continue;
-      try {
-        const j = JSON.parse(d);
-        if (j.usage) usage = j.usage;
-      } catch {}
+  const handleLine = (line) => {
+    const s = line.trim();
+    if (!s.startsWith("data:")) return line;
+    const d = s.slice(5).trim();
+    if (!d || d === "[DONE]") return line;
+    try {
+      const j = JSON.parse(d);
+      if (j.usage) usage = j.usage;
+      sanitizeChunk(j);
+      return `data: ${JSON.stringify(j)}`;
+    } catch {
+      return line;
     }
   };
 
@@ -530,13 +564,20 @@ function recordUsage(upstream, account, model) {
       try {
         const { done, value } = await reader.read();
         if (done) {
-          scan(new Uint8Array(), true);
+          buf += decoder.decode();
+          const tail = buf ? handleLine(buf.replace(/\r$/, "")) + "\n" : "";
+          buf = "";
+          if (tail) controller.enqueue(encoder.encode(tail));
           settle();
           controller.close();
           return;
         }
-        scan(value);
-        controller.enqueue(value);
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() ?? "";
+        if (!lines.length) return;
+        const out = lines.map((l) => handleLine(l.replace(/\r$/, "")) + "\n").join("");
+        controller.enqueue(encoder.encode(out));
       } catch (e) {
         settle();
         controller.error(e);

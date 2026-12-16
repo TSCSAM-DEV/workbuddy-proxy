@@ -5,13 +5,13 @@
 // Accounts, Models and Connect; About opens as a modal from the version chip
 // in the header, and the old /capacity and /about paths still resolve.
 
-import { summary, apiKey, orderedAccounts, accounts } from "./pool.js";
+import { summary, apiKey, orderedAccounts, accounts, chargeMode } from "./pool.js";
 import { modelReport, fallbackChain, isFreeModel } from "./quota.js";
 import { creditInfo, poolCredits } from "./credits.js";
 import { storeFile } from "./store.js";
 
 // shown on the About page and in the startup banner
-export const APP_VERSION = "1.0.11";
+export const APP_VERSION = "1.0.12";
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -218,6 +218,17 @@ details[open] summary{margin-bottom:10px}
 .footer{margin-top:34px;padding-top:16px;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;color:var(--faint);font-size:12px}
 .footer a{color:var(--dim)}
 .copy{cursor:pointer}
+.modegrid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:4px}
+@media(max-width:760px){.modegrid{grid-template-columns:1fr}}
+.modeopt{display:flex;flex-direction:column;gap:5px;border:1.5px solid var(--line);background:var(--card);border-radius:11px;padding:11px 12px;cursor:pointer;text-align:left;font-family:inherit;color:var(--fg);transition:border-color .12s,background .12s}
+.modeopt:hover{background:var(--bg);filter:none}
+.modeopt.on{border-color:var(--accent);background:var(--accent-soft)}
+.modeopt .mt{display:flex;align-items:center;gap:7px;font-weight:700;font-size:13.5px}
+.modeopt .md{font-size:12.5px;color:var(--dim);font-weight:400;line-height:1.5}
+.modeopt .ms{font-size:11.5px;color:var(--faint);font-weight:500}
+.modeopt .radio{width:14px;height:14px;border-radius:50%;border:2px solid var(--faint);flex:0 0 14px;position:relative}
+.modeopt.on .radio{border-color:var(--accent)}
+.modeopt.on .radio:after{content:"";position:absolute;inset:2px;border-radius:50%;background:var(--accent)}
 .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 15px;border-radius:9px;font-size:13px;z-index:80;opacity:0;transition:opacity .15s;pointer-events:none}
 .toast.show{opacity:1}
 @media(max-width:640px){.kv{grid-template-columns:1fr}.kv .k{margin-top:6px}}
@@ -388,6 +399,46 @@ function creditBar(pool) {
   return `<div class="bar${cls}"><i style="width:${pct}%"></i></div>`;
 }
 
+// CREDIT_MODES is the three-state switch on the dashboard. Each option carries
+// a short plain-language line so the choice needs no guessing.
+export const CREDIT_MODES = [
+  {
+    id: "free",
+    title: "No credits",
+    desc: "Never spends credits. Only zero-credit models are called; a paid model is refused, or its zero-credit twin is used when one exists.",
+    tag: "0 credit spent",
+  },
+  {
+    id: "prefer",
+    title: "Prefer credits",
+    desc: "Zero-credit models first. The account's credits are spent only when no zero-credit model can answer.",
+    tag: "free first, credits as fallback",
+  },
+  {
+    id: "credit",
+    title: "Credit only",
+    desc: "Always uses the account's credits on the model you named, even when a zero-credit model exists.",
+    tag: "always the named model",
+  },
+];
+
+function modeCard() {
+  const cur = chargeMode();
+  const opts = CREDIT_MODES.map((m) => {
+    const on = m.id === cur;
+    return `<button type="button" class="modeopt ${on ? "on" : ""}" data-mode="${esc(m.id)}" onclick="setMode(this,'${esc(m.id)}')" aria-pressed="${on}">
+      <span class="mt"><span class="radio"></span>${esc(m.title)}</span>
+      <span class="md">${esc(m.desc)}</span>
+      <span class="ms">${esc(m.tag)}</span>
+    </button>`;
+  }).join("");
+  return `<div class="card" id="creditModeCard">
+    <h2 style="margin-top:0">Credit usage</h2>
+    <p class="note" style="margin-top:0">How a request chooses between zero-credit models and the account's credit balance. Applies to every client using this proxy.</p>
+    <div class="modegrid">${opts}</div>
+  </div>`;
+}
+
 export function renderHome({ base, models = [] }) {
   const s = summary();
   const key = apiKey();
@@ -430,6 +481,8 @@ export function renderHome({ base, models = [] }) {
   const body = `
 <h1>Overview</h1>
 <p class="sub">A local OpenAI and Anthropic compatible proxy over WorkBuddy AI, signed in through the browser. No API key from WorkBuddy is needed.</p>
+
+${modeCard()}
 
 <div class="kpis">
   <div class="kpi">
@@ -492,6 +545,19 @@ export function renderHome({ base, models = [] }) {
 </div>
 
 <script>
+async function setMode(btn,mode){
+  const card=document.getElementById('creditModeCard');
+  const prev=card?card.querySelector('.modeopt.on'):null;
+  if(card)card.querySelectorAll('.modeopt').forEach(b=>b.classList.toggle('on',b===btn));
+  try{
+    const r=await fetch('/settings/charge-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:mode})});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    toast('Credit mode: '+btn.querySelector('.mt').textContent.trim());
+  }catch(e){
+    toast('Could not save: '+e.message);
+    if(prev)card.querySelectorAll('.modeopt').forEach(b=>b.classList.toggle('on',b===prev));
+  }
+}
 function toggleKey(){
   const el=document.getElementById('apiKey');
   const btn=document.getElementById('showKeyBtn');

@@ -46,7 +46,7 @@ whole thing is plain Node.js with the standard library.
 Debian and Ubuntu, one command:
 
 ```bash
-sudo apt install ./workbuddy-proxy_1.0.11_all.deb
+sudo apt install ./workbuddy-proxy_1.0.12_all.deb
 ```
 
 Any distribution, with the self-contained installer:
@@ -62,7 +62,7 @@ started, and the panel address is printed.
 
 ### Windows 10 and 11
 
-Unpack `workbuddy-proxy_1.0.11_windows.zip` and run:
+Unpack `workbuddy-proxy_1.0.12_windows.zip` and run:
 
 ```text
 install.cmd
@@ -132,6 +132,31 @@ WB_WAIT_MAX=15000      the wait budget in milliseconds
 WB_STREAM_FLUSH_MS=30  merge consecutive same-kind stream deltas for this many milliseconds
 REASONING_FORMAT=tag   wrap the reasoning phase in one <think> block for older harnesses
 WB_HEARTBEAT_MS=15000  SSE keep-alive comment interval while the model is silent
+```
+
+### Credit usage switch
+
+The Overview page of the panel has a Credit usage card with three states, each
+with a short plain-language description. The choice applies to every client
+using the proxy and is stored as `chargeMode` in `store.json`.
+
+- **No credits** — never spends credits; only zero-credit models are called.
+  A paid model with a zero-credit twin is served by the twin; one without a
+  twin is refused with HTTP 402.
+- **Prefer credits** — zero-credit models first; the account's credits are
+  spent only when no zero-credit model can answer. Default, the previous
+  behaviour.
+- **Credit only** — always uses the account's credits on the model the client
+  named, even when a zero-credit model exists. Accounts whose known balance is
+  empty are tried last.
+
+The switch is also available over the API:
+
+```bash
+curl http://localhost:3000/settings.json
+curl -X POST http://localhost:3000/settings/charge-mode \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"credit"}'
 ```
 
 ## Run from source

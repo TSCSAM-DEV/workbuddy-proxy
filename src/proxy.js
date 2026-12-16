@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createSseConverter, errorEvent, sanitizeChunk } from "./sse.js";
 import { SITE, WBError, domainOf, enterpriseHeaders } from "./auth.js";
 import { refreshCredits, spendCredits } from "./credits.js";
-import { runWithFallback, orderedAccounts, outFor, persist } from "./pool.js";
+import { runWithFallback, orderedAccounts, outFor, persist, chargeMode } from "./pool.js";
 export { sanitizeChunk, errorEvent } from "./sse.js";
 import {
   setPairs,
@@ -15,6 +15,7 @@ import {
   isGoneError,
   isQuotaError,
   isCreditError,
+  isFreeModel,
   resetOf,
 } from "./quota.js";
 
@@ -666,9 +667,11 @@ function recordUsage(upstream, account, model, { reasoningFormat = "field" } = {
 }
 
 // chainFor builds the order of models to try for one request; see
-// fallbackChain in quota.js for the reasoning behind the order.
-function chainFor(requested) {
-  return fallbackChain(requested, { twin: TWIN_ENABLED });
+// fallbackChain in quota.js for the reasoning behind the order. The credit
+// policy from the dashboard switch decides whether the paid half of a twin
+// pair may appear in the chain at all.
+function chainFor(requested, mode = chargeMode()) {
+  return fallbackChain(requested, { twin: TWIN_ENABLED, mode });
 }
 
 // chatCompletion sends a chat upstream, always streamed. It picks an account
@@ -705,7 +708,18 @@ export async function chatCompletion(rawBody, { signal } = {}) {
   if (!Array.isArray(body.messages) || !body.messages.length) throw new WBError("messages is required", 0, 400);
 
   const requested = body.model;
-  const chain = chainFor(requested);
+  const mode = chargeMode();
+  // In "free" mode a model that costs credits is never sent upstream: only a
+  // zero-credit twin of it is offered. When it has none there is nothing to
+  // try, and the caller is told why instead of being charged.
+  const chain = chainFor(requested, mode);
+  if (mode === "free" && !chain.length) {
+    throw new WBError(
+      `credit mode is "free": ${requested} costs credits and has no zero-credit twin; switch the credit mode on the dashboard to "Prefer credits" or "Credit only"`,
+      0,
+      402,
+    );
+  }
   // Every attempt in the chain draws from this one budget. A stall spends a
   // whole first-byte budget on one account, so without a ceiling a prompt that
   // cannot be served would walk every account of every model and hold the
@@ -809,7 +823,7 @@ export async function chatCompletion(rawBody, { signal } = {}) {
               clearTimeout(totalTimer);
             }
           },
-          { model, signal },
+          { model, signal, mode },
         );
         return {
           res: recordUsage(result.res, result.account, model, { reasoningFormat: fmt.format }),

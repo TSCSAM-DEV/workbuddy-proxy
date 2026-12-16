@@ -23,6 +23,9 @@ import {
   stateOf,
   outModels,
   nextReset,
+  normalizeMode,
+  canCharge,
+  isFreeModel,
 } from "./quota.js";
 
 const COOLDOWN_AUTH_MS = 10 * 60 * 1000; // a refused token
@@ -134,6 +137,20 @@ export function updateAccount(id, patch) {
   return a;
 }
 
+// chargeMode is the credit policy currently selected on the dashboard:
+// free (never charge), prefer (free first, credits as fallback), credit
+// (always charge the account for the model asked for).
+export function chargeMode() {
+  return normalizeMode(getStore().chargeMode);
+}
+
+export function setChargeMode(mode) {
+  const s = getStore();
+  s.chargeMode = normalizeMode(mode);
+  saveStore(s);
+  return s.chargeMode;
+}
+
 // orderedAccounts is the selection order: the primary first, then the rest in
 // the order they were added. Disabled accounts and accounts cooling down are
 // left out unless nothing else is left.
@@ -141,7 +158,11 @@ export function updateAccount(id, patch) {
 // With a model given, an account whose bucket for that model is known to be
 // empty is pushed behind the ones that still have room, but never dropped:
 // the ledger can be stale and the real answer is the upstream response.
-export function orderedAccounts({ includeCooling = false, model = "" } = {}) {
+//
+// With mode "credit" and a model that costs credits, an account whose balance
+// is known to be empty is pushed to the back the same way, so the first
+// attempt lands on an account that can actually pay.
+export function orderedAccounts({ includeCooling = false, model = "", mode } = {}) {
   const s = getStore();
   const live = s.accounts.filter((a) => !a.disabled);
   const primary = live.find((a) => a.id === s.primaryId);
@@ -150,14 +171,19 @@ export function orderedAccounts({ includeCooling = false, model = "" } = {}) {
   if (includeCooling) return all;
 
   const now = Date.now();
+  const m = normalizeMode(mode ?? s.chargeMode);
+  const paidModel = !!model && !isFreeModel(model);
   const resting = (a) => (a.cooldownUntil || 0) > now;
   const spent = (a) => (model ? isOut(a, model) : false);
+  // an account that cannot pay for a paid model under this mode is treated
+  // like one whose bucket is spent: behind the ones that can, never dropped
+  const cannotPay = (a) => (paidModel && !canCharge(a, m) ? true : false);
 
   const tiers = [
-    all.filter((a) => !resting(a) && !spent(a)),
-    all.filter((a) => !resting(a) && spent(a)),
-    all.filter((a) => resting(a) && !spent(a)),
-    all.filter((a) => resting(a) && spent(a)),
+    all.filter((a) => !resting(a) && !spent(a) && !cannotPay(a)),
+    all.filter((a) => !resting(a) && (spent(a) || cannotPay(a))),
+    all.filter((a) => resting(a) && !spent(a) && !cannotPay(a)),
+    all.filter((a) => resting(a) && (spent(a) || cannotPay(a))),
   ];
   for (const t of tiers) if (t.length) return t;
   return all;
@@ -347,8 +373,8 @@ async function usable(a) {
 // candidates returns the accounts to try, in order, already renewed where
 // needed. Use it as: for each candidate, attempt the call; on a retryable
 // failure mark it and move to the next candidate.
-export async function candidates({ model = "" } = {}) {
-  const list = orderedAccounts({ model });
+export async function candidates({ model = "", mode } = {}) {
+  const list = orderedAccounts({ model, mode });
   const out = [];
   for (const a of list) {
     try {
@@ -370,8 +396,8 @@ export async function candidates({ model = "" } = {}) {
 //
 // Pass `model` so a model-level allowance failure is recorded against that
 // model on that account instead of resting the whole account.
-export async function runWithFallback(fn, { onAttempt, model = "", signal } = {}) {
-  const list = await candidates({ model });
+export async function runWithFallback(fn, { onAttempt, model = "", signal, mode } = {}) {
+  const list = await candidates({ model, mode });
   if (!list.length) {
     throw new WBError("no usable account; open /login and sign in", 0, 401);
   }

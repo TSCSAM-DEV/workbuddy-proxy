@@ -16,6 +16,8 @@ import {
   apiKey,
   summary,
   isTransportError,
+  chargeMode,
+  setChargeMode,
 } from "./pool.js";
 import { fromTokens, saveStore, storeFile } from "./store.js";
 import {
@@ -28,7 +30,7 @@ import {
   orderPreview,
   errorEvent,
 } from "./proxy.js";
-import { modelReport, outModels } from "./quota.js";
+import { modelReport, outModels, MODES, normalizeMode } from "./quota.js";
 import {
   toOpenAIRequest,
   toAnthropicResponse,
@@ -512,6 +514,18 @@ const server = createServer(async (req, res) => {
       s.apiKey = key || "wbp-" + (await import("node:crypto")).randomBytes(24).toString("base64url");
       saveStore(s);
       return sendJson(res, 200, { apiKey: s.apiKey });
+    }
+    if (method === "GET" && path === "/settings.json") {
+      return sendJson(res, 200, { chargeMode: chargeMode(), modes: MODES });
+    }
+    if (method === "POST" && path === "/settings/charge-mode") {
+      const b = await readJsonBody(req);
+      const next = String(b.mode || "");
+      if (!MODES.includes(next)) {
+        return sendJson(res, 400, { error: { message: `mode must be one of ${MODES.join(", ")}`, type: "invalid_request_error" } });
+      }
+      setChargeMode(next);
+      return sendJson(res, 200, { ok: true, chargeMode: chargeMode() });
     }
     if (method === "GET" && path === "/accounts.json") {
       return sendJson(res, 200, { accounts: summary(), primaryId: getStore().primaryId, order: orderPreview() });

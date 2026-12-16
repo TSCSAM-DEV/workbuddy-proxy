@@ -28,8 +28,16 @@ export function accountId(seed) {
   return "acc_" + createHash("sha256").update(String(seed || randomBytes(8).toString("hex"))).digest("hex").slice(0, 10);
 }
 
+// CHARGE_MODES is the credit policy the dashboard switch selects:
+//   free    — only models on a zero-credit promotion; a paid model is refused
+//             rather than charged, and its zero-credit twin is tried instead
+//   prefer  — zero-credit models first; the account's credits are spent only
+//             when no zero-credit model can answer
+//   credit  — always spend the account's credits on the model the client named
+export const CHARGE_MODES = ["free", "prefer", "credit"];
+
 function blank() {
-  return { version: VERSION, apiKey: "", accounts: [], primaryId: "" };
+  return { version: VERSION, apiKey: "", accounts: [], primaryId: "", chargeMode: "prefer" };
 }
 
 function normalize(s) {
@@ -37,6 +45,7 @@ function normalize(s) {
   store.version = VERSION;
   store.accounts = Array.isArray(store.accounts) ? store.accounts.map(fix) : [];
   if (!store.apiKey) store.apiKey = newApiKey();
+  if (!CHARGE_MODES.includes(store.chargeMode)) store.chargeMode = "prefer";
   // a primary that no longer exists falls back to the first account
   if (store.primaryId && !store.accounts.some((a) => a.id === store.primaryId)) store.primaryId = "";
   if (!store.primaryId && store.accounts.length) store.primaryId = store.accounts[0].id;

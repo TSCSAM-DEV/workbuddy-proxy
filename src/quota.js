@@ -68,7 +68,7 @@ export function twinChain(model) {
 // other free model before spending credits on the paid twin.
 
 // The two the site has advertised, used only until config is read once.
-const DEFAULT_FREE = ["deepseek-v4.1-flash", "hy4flash-free"];
+const DEFAULT_FREE = ["deepseek-v4.1-flash"];
 let freeSet = new Set(DEFAULT_FREE);
 
 function inSchedule(s, now) {
@@ -81,7 +81,18 @@ function inSchedule(s, now) {
 }
 
 // setPromotions takes config.modelPromotions and keeps the models that are
-// zero-credit right now.
+// zero-credit right now. `promoFree` is the set of models with an active
+// zero-credit promotion; `freeSet` is the broader set the proxy treats as free
+// (promotions today plus the plan's built-in free twins such as hy4flash-free,
+// which are matched by the -free suffix and never cost credits even though no
+// promotion names them). The two are kept apart because a policy switch that
+// says "do not spend credits" means the promotional models, not merely the
+// ones with free in their name.
+let promoFree = new Set(DEFAULT_FREE);
+// Models that carry no credit cost by construction: they are named -free and
+// the site's twin table pairs them with a paid twin.
+const BUILTIN_FREE = ["hy4flash-free"];
+
 export function setPromotions(list) {
   if (!Array.isArray(list)) return;
   const now = Date.now();
@@ -92,10 +103,16 @@ export function setPromotions(list) {
     if (!inSchedule(p.schedule, now)) continue;
     for (const id of p.modelIds ?? []) if (typeof id === "string" && id) ids.push(id);
   }
-  if (ids.length) freeSet = new Set(ids);
+  if (ids.length) {
+    promoFree = new Set(ids);
+    freeSet = new Set([...ids, ...BUILTIN_FREE.filter((m) => !ids.includes(m))]);
+  }
 }
 
 export const isFreeModel = (model) => freeSet.has(model);
+// isPromoModel is a model that costs no credits because of an active
+// zero-credit promotion right now.
+export const isPromoModel = (model) => promoFree.has(model);
 
 // freeModels lists the zero-credit models of the plan, optionally without one.
 export function freeModels(except = "") {
@@ -108,15 +125,56 @@ export function freeModels(except = "") {
 // offered the plan's other zero-credit models, since those cost nothing. A paid
 // model is never quietly swapped for an unrelated free one: a client asking for
 // a specific model should not receive a different vendor's answer.
-export function fallbackChain(requested, { twin = true } = {}) {
-  if (!twin) return [requested];
-  const chain = [requested];
+// With mode "free" (no credits to be spent) the paid half of a twin pair is
+// never offered as a fallback: the chain stops at the zero-credit twin, and a
+// request for a paid model is answered by its zero-credit twin instead.
+export function fallbackChain(requested, { twin = true, mode = "prefer" } = {}) {
+  const noCharge = mode === "free";
+  // A model that costs credits is only ever the first entry, never a fallback.
+  const costs = (m) => !isFreeModel(m);
+  const chain = [];
   const push = (m) => {
     if (m && !chain.includes(m)) chain.push(m);
   };
-  for (const m of twinChain(requested)) push(m);
+  if (!(noCharge && costs(requested))) push(requested);
+  if (twin) {
+    for (const m of twinChain(requested)) if (!(noCharge && costs(m))) push(m);
+  }
   if (isFreeModel(requested)) for (const m of freeModels(requested)) push(m);
+  // "free" mode with a paid model that has no zero-credit twin: the chain is
+  // empty, and the caller decides what to say about it.
   return chain;
+}
+
+// ---------------------------------------------------------------------------
+// credit policy (the dashboard switch)
+// ---------------------------------------------------------------------------
+
+// MODES:
+//   free    — never spend credits: only zero-credit models are called
+//   prefer  — zero-credit models first; spend credits only when none can answer
+//   credit  — always spend the account's credits on the model the client named
+export const MODES = ["free", "prefer", "credit"];
+
+export function normalizeMode(mode) {
+  return MODES.includes(mode) ? mode : "prefer";
+}
+
+// canCharge reports whether this account can pay for a credit-costing model
+// under the given mode. In "free" mode nobody may be charged. In "credit" mode
+// an account whose balance is known to be empty is rejected before the call so
+// the next account with credits is tried without wasting a round trip. In
+// "prefer" mode the paid tier is the fallback after the free tier, so an empty
+// balance is only checked at the point of use, through isOut below.
+export function canCharge(a, mode) {
+  if (mode === "free") return false;
+  if (mode === "credit") {
+    const now = Date.now();
+    if ((a.creditUntil || 0) > now) return false;
+    const c = a.credit;
+    if (c && Number.isFinite(Number(c.remain)) && Number(c.remain) <= 0) return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------

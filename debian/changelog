@@ -1,3 +1,24 @@
+workbuddy-proxy (1.0.12) stable; urgency=medium
+
+  * Three-state credit switch on the dashboard (Credit usage card on the
+    Overview page), stored as chargeMode in store.json and readable/writable
+    at GET /settings.json and POST /settings/charge-mode:
+      free    never spends credits: only zero-credit models are called; a paid
+              model is refused with HTTP 402 unless it has a zero-credit twin,
+              which is then used instead
+      prefer  zero-credit models first, credits only when no zero-credit model
+              can answer (default; previous behaviour)
+      credit  always spend the account's credits on the model the client named;
+              accounts with an empty known balance are tried last
+  * Each option carries a short plain-language description in the panel so the
+    choice needs no guessing.
+  * New test suite test/credit-mode.mjs (fallback chain per mode, canCharge,
+    account ordering, chatCompletion refusal and twin substitution, panel
+    rendering); build-deb.sh --test now runs nine suites.
+  * Version 1.0.12.
+
+ -- tscsam <tscsam@users.noreply.github.com>  Thu, 17 Dec 2026 00:00:00 +0000
+
 workbuddy-proxy (1.0.11) stable; urgency=medium
 
   * Harness-agnostic core: the proxy decides from the endpoint and the request

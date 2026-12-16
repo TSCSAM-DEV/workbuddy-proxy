@@ -263,5 +263,17 @@ if [ "${1:-}" = "--test" ]; then
   fi
   rm -rf "$HCTMP"
 
+  # The three-state credit switch: no credits, prefer credits, credit only.
+  echo
+  echo "==> checking the credit mode"
+  CMTMP="$(mktemp -d)"
+  if HOME="$CMTMP" node "$HERE/test/credit-mode.mjs" >"$CMTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$CMTMP/out.log"
+  else
+    sed 's/^/  /' "$CMTMP/out.log"
+    echo "  the credit mode FAILED"; rm -rf "$CMTMP"; exit 1
+  fi
+  rm -rf "$CMTMP"
+
   echo "  all checks passed"
 fi

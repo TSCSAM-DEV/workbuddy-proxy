@@ -46,7 +46,7 @@ whole thing is plain Node.js with the standard library.
 Debian and Ubuntu, one command:
 
 ```bash
-sudo apt install ./workbuddy-proxy_1.0.12_all.deb
+sudo apt install ./workbuddy-proxy_1.0.13_all.deb
 ```
 
 Any distribution, with the self-contained installer:
@@ -62,7 +62,7 @@ started, and the panel address is printed.
 
 ### Windows 10 and 11
 
-Unpack `workbuddy-proxy_1.0.12_windows.zip` and run:
+Unpack `workbuddy-proxy_1.0.13_windows.zip` and run:
 
 ```text
 install.cmd
@@ -108,7 +108,10 @@ Model      deepseek-v4.1-flash   (or any id from the Models page)
 
 Both API surfaces accept `Authorization: Bearer <key>` and `x-api-key: <key>`.
 Streamed responses carry SSE keep-alive comments while the model is silent, and
-failover happens only before the first byte reaches the client.
+failover happens only before the first byte reaches the client. A streamed
+request gets its headers at once and a keep-alive comment is sent every
+`WB_HEARTBEAT_MS` while the upstream is still prefilling, so a large
+compaction prompt does not trip the client's own headers timeout.
 
 ## How capacity is handled
 

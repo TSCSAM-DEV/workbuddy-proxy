@@ -11,7 +11,7 @@ import { creditInfo, poolCredits } from "./credits.js";
 import { storeFile } from "./store.js";
 
 // shown on the About page and in the startup banner
-export const APP_VERSION = "1.0.12";
+export const APP_VERSION = "1.0.13";
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);

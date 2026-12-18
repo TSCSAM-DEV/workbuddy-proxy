@@ -275,5 +275,19 @@ if [ "${1:-}" = "--test" ]; then
   fi
   rm -rf "$CMTMP"
 
+  # A streamed request must get its headers at once: a compaction-sized prompt
+  # can keep the upstream silent for minutes and the client gives up on its own
+  # headers timeout otherwise.
+  echo
+  echo "==> checking early stream headers"
+  EHTMP="$(mktemp -d)"
+  if HOME="$EHTMP" timeout 90 node "$HERE/test/early-headers.mjs" >"$EHTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$EHTMP/out.log"
+  else
+    sed 's/^/  /' "$EHTMP/out.log"
+    echo "  the early headers contract FAILED"; rm -rf "$EHTMP"; exit 1
+  fi
+  rm -rf "$EHTMP"
+
   echo "  all checks passed"
 fi

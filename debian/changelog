@@ -1,3 +1,25 @@
+workbuddy-proxy (1.0.13) stable; urgency=medium
+
+  * Compaction no longer drops the connection: a streamed request now gets
+    its SSE response headers immediately and a keep-alive comment every
+    WB_HEARTBEAT_MS while the upstream is still prefilling. A compaction-sized
+    prompt (several MB, thousands of messages) used to keep the upstream
+    silent for minutes before its first byte; the harness hit its own headers
+    timeout ("Headers Timeout Error") and reconnected, which looked like the
+    model being cut off during /compact or automatic compaction.
+  * The Anthropic streaming path sends the same early headers with an
+    Anthropic ping event while it waits.
+  * Keep-alives after the first byte are now an interval for the whole silent
+    period, not a one-shot timer for the first interval: a model that paused
+    for minutes after some output left the client with no bytes at all until
+    its own idle timeout closed the connection.
+  * New test suite test/early-headers.mjs (headers before upstream first byte,
+    keep-alive before the first frame, the stream still ends with the answer
+    and [DONE]); build-deb.sh --test now runs ten suites.
+  * Version 1.0.13.
+
+ -- tscsam <tscsam@users.noreply.github.com>  Sat, 19 Dec 2026 00:00:00 +0000
+
 workbuddy-proxy (1.0.12) stable; urgency=medium
 
   * Three-state credit switch on the dashboard (Credit usage card on the

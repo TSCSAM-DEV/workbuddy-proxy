@@ -67,6 +67,10 @@ const CORS = {
 };
 
 function sendJson(res, status, body) {
+  if (res.headersSent) {
+    res.end(JSON.stringify(body, null, 2));
+    return;
+  }
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...CORS });
   res.end(JSON.stringify(body, null, 2));
 }
@@ -219,28 +223,57 @@ async function handleChat(req, res) {
     if (!res.writableFinished) stop.abort();
   });
 
+  // A streaming client (a harness) starts its own "headers timeout" the moment
+  // the request leaves. A compaction-sized prompt (4 MB, thousands of
+  // messages) can keep the upstream silent for minutes before its first byte,
+  // and waiting for that byte before writing headers makes the client give up
+  // with "Headers Timeout Error" and reconnect. So for a stream the headers go
+  // out at once and a keep-alive comment is written every HEARTBEAT_MS while
+  // the upstream is still being picked and read; the real frames follow the
+  // moment the first upstream byte arrives. The stream keep-alive in the loop
+  // below keeps them coming after that.
+  let earlyHeartbeat = null;
+  if (wantsStream) {
+    res.writeHead(200, { ...streamHeaders(), ...CORS });
+    res.flushHeaders?.();
+    const earlyBeat = () => {
+      if (!alive(res)) return;
+      try {
+        res.write(": keep-alive\n\n");
+      } catch {}
+    };
+    earlyBeat();
+    earlyHeartbeat = setInterval(earlyBeat, HEARTBEAT_MS);
+    earlyHeartbeat.unref?.();
+  }
   try {
     const { res: upstream, model, requested, account } = await chatCompletion(body, { signal: stop.signal });
+    if (earlyHeartbeat) {
+      clearInterval(earlyHeartbeat);
+      earlyHeartbeat = null;
+    }
     const served = model !== requested ? { "X-WorkBuddy-Model": model, "X-WorkBuddy-Requested": requested } : {};
     if (wantsStream) {
-      res.writeHead(200, { ...streamHeaders(), ...CORS, ...served });
+      // The headers went out before the model was known; the model an answer
+      // actually used is named in each streamed frame by the converter.
       if (!upstream.body) return res.end();
       const reader = upstream.body.getReader();
-      let heartbeat = null;
+      // A silent model must not look like a dead socket to a client with its
+      // own idle timer: one SSE comment every 15 s, for as long as the read
+      // is pending. A one-shot timeout only covered the first interval; a
+      // model that paused for minutes after some output left the client with
+      // no bytes at all until its own idle timeout closed the connection.
       const beat = () => {
         if (!alive(res)) return;
         try {
           res.write(": keep-alive\n\n");
         } catch {}
       };
+      let heartbeat = setInterval(beat, HEARTBEAT_MS);
+      heartbeat.unref?.();
       try {
         for (;;) {
-          // A silent model must not look like a dead socket to a client with
-          // its own idle timer: one SSE comment every 15 s keeps it alive.
-          heartbeat = setTimeout(beat, HEARTBEAT_MS);
           const { done, value } = await reader.read();
-          clearTimeout(heartbeat);
-          heartbeat = null;
           if (done) break;
           if (!alive(res)) {
             // the reader hangs up: stop pulling, tell upstream, and leave
@@ -251,11 +284,13 @@ async function handleChat(req, res) {
           res.write(value);
         }
       } catch (e) {
-        clearTimeout(heartbeat);
         if (!isDisconnect(e) && alive(res)) {
           res.write(errorEvent(e));
           res.write("data: [DONE]\n\n");
         }
+      } finally {
+        clearInterval(heartbeat);
+        heartbeat = null;
       }
       if (alive(res)) res.end();
       return;
@@ -264,6 +299,10 @@ async function handleChat(req, res) {
     if (model !== requested) whole.workbuddy = { requested, served: model, account: account?.label ?? "" };
     if (alive(res)) sendJson(res, 200, whole);
   } catch (e) {
+    if (earlyHeartbeat) {
+      clearInterval(earlyHeartbeat);
+      earlyHeartbeat = null;
+    }
     if (isDisconnect(e)) return; // the caller is gone; nothing to answer
     // The caller cancelled: there is nobody left to read an error, and writing
     // one only fails again on the closed socket.
@@ -298,20 +337,40 @@ async function handleAnthropicMessages(req, res) {
     if (!res.writableFinished) stop.abort();
   });
 
+  // Same early-header rule as handleChat: a streamed answer sends its headers
+  // and keep-alive pings at once, while the upstream is still being chosen and
+  // read, so a long prefill cannot trip the client's headers timeout.
+  let earlyHeartbeat = null;
+  if (wantsStream) {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+      ...CORS,
+    });
+    res.flushHeaders?.();
+    const earlyBeat = () => {
+      if (!alive(res)) return;
+      try {
+        res.write("event: ping\ndata: {\"type\":\"ping\"}\n\n");
+      } catch {}
+    };
+    earlyBeat();
+    earlyHeartbeat = setInterval(earlyBeat, HEARTBEAT_MS);
+    earlyHeartbeat.unref?.();
+  }
+
   try {
     const openaiReq = toOpenAIRequest(body);
     const { res: upstream, model, requested, account } = await chatCompletion(openaiReq, { signal: stop.signal });
+    if (earlyHeartbeat) {
+      clearInterval(earlyHeartbeat);
+      earlyHeartbeat = null;
+    }
     const served = model !== requested ? { "X-WorkBuddy-Model": model, "X-WorkBuddy-Requested": requested } : {};
 
     if (wantsStream) {
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-        ...CORS,
-        ...served,
-      });
       if (!upstream.body) return res.end();
       const reader = upstream.body.getReader();
       const decoder = new TextDecoder();
@@ -326,19 +385,20 @@ async function handleAnthropicMessages(req, res) {
           }
         },
       });
-      let heartbeat = null;
+      // One ping every HEARTBEAT_MS for as long as the upstream is silent,
+      // not just the first interval: a model that pauses for minutes after
+      // some output still has to look alive to the client's idle timer.
       const beat = () => {
         if (!alive(res)) return;
         try {
           res.write("event: ping\ndata: {\"type\":\"ping\"}\n\n");
         } catch {}
       };
+      let heartbeat = setInterval(beat, HEARTBEAT_MS);
+      heartbeat.unref?.();
       try {
         for (;;) {
-          heartbeat = setTimeout(beat, HEARTBEAT_MS);
           const { done, value } = await reader.read();
-          clearTimeout(heartbeat);
-          heartbeat = null;
           if (done) break;
           if (!alive(res)) {
             stop.abort();
@@ -350,11 +410,13 @@ async function handleAnthropicMessages(req, res) {
         stream.feed(decoder.decode());
         stream.end();
       } catch (e) {
-        clearTimeout(heartbeat);
         if (!isDisconnect(e) && alive(res)) {
           stream.feed(`data: ${JSON.stringify({ error: { message: e.message } })}\n\n`);
           stream.end();
         }
+      } finally {
+        clearInterval(heartbeat);
+        heartbeat = null;
       }
       if (alive(res)) res.end();
       return;
@@ -365,6 +427,10 @@ async function handleAnthropicMessages(req, res) {
     const out = toAnthropicResponse(whole, { model });
     if (alive(res)) sendJson(res, 200, out);
   } catch (e) {
+    if (earlyHeartbeat) {
+      clearInterval(earlyHeartbeat);
+      earlyHeartbeat = null;
+    }
     if (isDisconnect(e)) return;
     if (e?.name === "AbortError" || stop.signal.aborted) return;
     const { status, body: errBody } = anthropicError(e);

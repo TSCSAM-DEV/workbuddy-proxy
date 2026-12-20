@@ -4,6 +4,7 @@
 // pool that goes primary first and falls back.
 
 import { createServer } from "node:http";
+import { randomBytes } from "node:crypto";
 
 import { SITE, WBError, beginSignIn, waitForToken, finishSignIn } from "./auth.js";
 import {
@@ -29,7 +30,11 @@ import {
   streamHeaders,
   orderPreview,
   errorEvent,
+  CHAIN_MAX_MS,
+  withStallRetry,
 } from "./proxy.js";
+import { createSseConverter } from "./sse.js";
+import { compactChunked, needsChunking } from "./compact.js";
 import { modelReport, outModels, MODES, normalizeMode } from "./quota.js";
 import {
   toOpenAIRequest,
@@ -207,6 +212,22 @@ async function startSignIn() {
 // api
 // ---------------------------------------------------------------------------
 
+// querySource reads the tag a harness puts on a call when it sends one. ZCode
+// marks every request with x-zcode-query-source: main_turn, compact, …
+const querySource = (req) => String(req.headers["x-zcode-query-source"] ?? "").trim().toLowerCase();
+
+// A compaction summary is written over the harness's own context, so half of
+// one is worse than none — and it is the one answer nobody watches token by
+// token. So the summary is held back until it is complete, and a generation
+// that falls silent halfway is opened again in between; the harness receives
+// one whole summary or an error, never a cut-off one. The hold ends by itself
+// once the request's whole window has been spent (CHAIN_MAX_MS), which is the
+// last moment the harness is still listening: past that point whatever is
+// coming is streamed live. WB_COMPACT_BUFFER=0 streams every answer live as
+// before.
+const COMPACT_BUFFER = process.env.WB_COMPACT_BUFFER !== "0";
+const COMPACT_BUFFER_MS = Number(process.env.WB_COMPACT_BUFFER_MS ?? CHAIN_MAX_MS);
+
 async function handleChat(req, res) {
   let body;
   try {
@@ -215,6 +236,8 @@ async function handleChat(req, res) {
     return errorResponse(res, e);
   }
   const wantsStream = body?.stream === true;
+  const buffer = wantsStream && COMPACT_BUFFER && querySource(req) === "compact";
+  const arrivedAt = Date.now();
 
   // The upstream stream is abandoned when the client goes away, so a closed
   // tab does not leave a request running against the allowance.
@@ -231,11 +254,15 @@ async function handleChat(req, res) {
   // out at once and a keep-alive comment is written every HEARTBEAT_MS while
   // the upstream is still being picked and read; the real frames follow the
   // moment the first upstream byte arrives. The stream keep-alive in the loop
-  // below keeps them coming after that.
+  // below keeps them coming after that. It runs for every attempt, so a
+  // reopened request is covered just the same.
   let earlyHeartbeat = null;
-  if (wantsStream) {
-    res.writeHead(200, { ...streamHeaders(), ...CORS });
-    res.flushHeaders?.();
+  const startEarlyHeartbeat = () => {
+    if (!wantsStream || earlyHeartbeat || !alive(res)) return;
+    if (!res.headersSent) {
+      res.writeHead(200, { ...streamHeaders(), ...CORS });
+      res.flushHeaders?.();
+    }
     const earlyBeat = () => {
       if (!alive(res)) return;
       try {
@@ -245,64 +272,134 @@ async function handleChat(req, res) {
     earlyBeat();
     earlyHeartbeat = setInterval(earlyBeat, HEARTBEAT_MS);
     earlyHeartbeat.unref?.();
-  }
-  try {
-    const { res: upstream, model, requested, account } = await chatCompletion(body, { signal: stop.signal });
+  };
+  const stopEarlyHeartbeat = () => {
     if (earlyHeartbeat) {
       clearInterval(earlyHeartbeat);
       earlyHeartbeat = null;
     }
-    const served = model !== requested ? { "X-WorkBuddy-Model": model, "X-WorkBuddy-Requested": requested } : {};
-    if (wantsStream) {
-      // The headers went out before the model was known; the model an answer
-      // actually used is named in each streamed frame by the converter.
-      if (!upstream.body) return res.end();
-      const reader = upstream.body.getReader();
-      // A silent model must not look like a dead socket to a client with its
-      // own idle timer: one SSE comment every 15 s, for as long as the read
-      // is pending. A one-shot timeout only covered the first interval; a
-      // model that paused for minutes after some output left the client with
-      // no bytes at all until its own idle timeout closed the connection.
-      const beat = () => {
-        if (!alive(res)) return;
-        try {
-          res.write(": keep-alive\n\n");
-        } catch {}
-      };
-      let heartbeat = setInterval(beat, HEARTBEAT_MS);
-      heartbeat.unref?.();
+  };
+
+  // Every attempt, opened or reopened, shares this ceiling, and `written`
+  // counts what the caller has received of the answer: a stalled upstream is
+  // retried only while that is still nothing (see withStallRetry).
+  const deadline = arrivedAt + CHAIN_MAX_MS;
+  let written = 0;
+  // A history too large for one request is summarized in pieces (compact.js);
+  // the harness then receives the merged summary as one ordinary answer.
+  const chunked = wantsStream && querySource(req) === "compact" && needsChunking(body);
+  try {
+    if (chunked) {
+      startEarlyHeartbeat();
+      let text;
       try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!alive(res)) {
-            // the reader hangs up: stop pulling, tell upstream, and leave
-            stop.abort();
-            await reader.cancel().catch(() => {});
-            return;
-          }
-          res.write(value);
-        }
-      } catch (e) {
-        if (!isDisconnect(e) && alive(res)) {
-          res.write(errorEvent(e));
-          res.write("data: [DONE]\n\n");
-        }
+        text = await compactChunked(body, { signal: stop.signal, deadline });
       } finally {
-        clearInterval(heartbeat);
-        heartbeat = null;
+        stopEarlyHeartbeat();
+      }
+      if (!alive(res)) return;
+      // The merged summary goes out exactly like a direct answer: one body of
+      // frames built by the converter, written through the same loop. Only the
+      // first and last frame of an answer are made here; the text is one piece.
+      const conv = createSseConverter({ model: body?.model ?? "", emit: (frame) => frames.push(frame) });
+      const frames = [];
+      const id = "chatcmpl-" + randomBytes(12).toString("hex");
+      conv.feed(`data: ${JSON.stringify({ id, model: body?.model ?? "", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] })}\n\n`);
+      conv.feed(`data: ${JSON.stringify({ id, model: body?.model ?? "", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      conv.feed("data: [DONE]\n\n");
+      for (const frame of frames) {
+        if (!alive(res)) return;
+        res.write(frame);
+        written += frame.length;
       }
       if (alive(res)) res.end();
       return;
     }
-    const whole = await collectStream(upstream, { model });
-    if (model !== requested) whole.workbuddy = { requested, served: model, account: account?.label ?? "" };
-    if (alive(res)) sendJson(res, 200, whole);
+    await withStallRetry(
+      async (until) => {
+        startEarlyHeartbeat();
+        try {
+          return await chatCompletion(body, { signal: stop.signal, deadline, until });
+        } finally {
+          stopEarlyHeartbeat();
+        }
+      },
+      async ({ res: upstream, model, requested, account }) => {
+        if (!wantsStream) {
+          const whole = await collectStream(upstream, { model });
+          if (model !== requested) whole.workbuddy = { requested, served: model, account: account?.label ?? "" };
+          if (alive(res)) sendJson(res, 200, whole);
+          return;
+        }
+        // The headers went out before the model was known; the model an answer
+        // actually used is named in each streamed frame by the converter.
+        if (!upstream.body) return res.end();
+        const reader = upstream.body.getReader();
+        // A silent model must not look like a dead socket to a client with its
+        // own idle timer: one SSE comment every 15 s, for as long as the read
+        // is pending. A one-shot timeout only covered the first interval; a
+        // model that paused for minutes after some output left the client with
+        // no bytes at all until its own idle timeout closed the connection.
+        const beat = () => {
+          if (!alive(res)) return;
+          try {
+            res.write(": keep-alive\n\n");
+          } catch {}
+        };
+        let heartbeat = setInterval(beat, HEARTBEAT_MS);
+        heartbeat.unref?.();
+        // frames of a compaction summary, held back until the answer is complete
+        let held = buffer ? [] : null;
+        const release = () => {
+          if (!held) return;
+          const frames = held;
+          held = null;
+          if (!frames.length || !alive(res)) return;
+          try {
+            const out = Buffer.concat(frames.map((f) => Buffer.from(f)));
+            res.write(out);
+            written += out.length;
+          } catch {}
+        };
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!alive(res)) {
+              // the reader hangs up: stop pulling, tell upstream, and leave
+              stop.abort();
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            if (held) {
+              held.push(value);
+              if (Date.now() - arrivedAt >= COMPACT_BUFFER_MS) release();
+            } else {
+              res.write(value);
+              written += value.length;
+            }
+          }
+          release();
+        } catch (e) {
+          // A stalled upstream is not answered here: while nothing has reached
+          // the caller the request is opened again, and otherwise the outer
+          // handler writes the one error frame.
+          if (e?.stalled) throw e;
+          if (!isDisconnect(e) && alive(res)) {
+            release();
+            res.write(errorEvent(e));
+            res.write("data: [DONE]\n\n");
+          }
+        } finally {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+        if (alive(res)) res.end();
+      },
+      { canRetry: () => written === 0, deadline, signal: stop.signal },
+    );
   } catch (e) {
-    if (earlyHeartbeat) {
-      clearInterval(earlyHeartbeat);
-      earlyHeartbeat = null;
-    }
+    stopEarlyHeartbeat();
     if (isDisconnect(e)) return; // the caller is gone; nothing to answer
     // The caller cancelled: there is nobody left to read an error, and writing
     // one only fails again on the closed socket.
@@ -331,6 +428,8 @@ async function handleAnthropicMessages(req, res) {
     return sendJson(res, status, errBody);
   }
   const wantsStream = body?.stream === true;
+  const buffer = wantsStream && COMPACT_BUFFER && querySource(req) === "compact";
+  const arrivedAt = Date.now();
 
   const stop = new AbortController();
   res.on("close", () => {
@@ -339,17 +438,21 @@ async function handleAnthropicMessages(req, res) {
 
   // Same early-header rule as handleChat: a streamed answer sends its headers
   // and keep-alive pings at once, while the upstream is still being chosen and
-  // read, so a long prefill cannot trip the client's headers timeout.
+  // read, so a long prefill cannot trip the client's headers timeout. The
+  // ping runs for every attempt, reopened ones included.
   let earlyHeartbeat = null;
-  if (wantsStream) {
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-      ...CORS,
-    });
-    res.flushHeaders?.();
+  const startEarlyHeartbeat = () => {
+    if (!wantsStream || earlyHeartbeat || !alive(res)) return;
+    if (!res.headersSent) {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+        ...CORS,
+      });
+      res.flushHeaders?.();
+    }
     const earlyBeat = () => {
       if (!alive(res)) return;
       try {
@@ -359,78 +462,135 @@ async function handleAnthropicMessages(req, res) {
     earlyBeat();
     earlyHeartbeat = setInterval(earlyBeat, HEARTBEAT_MS);
     earlyHeartbeat.unref?.();
-  }
-
-  try {
-    const openaiReq = toOpenAIRequest(body);
-    const { res: upstream, model, requested, account } = await chatCompletion(openaiReq, { signal: stop.signal });
+  };
+  const stopEarlyHeartbeat = () => {
     if (earlyHeartbeat) {
       clearInterval(earlyHeartbeat);
       earlyHeartbeat = null;
     }
-    const served = model !== requested ? { "X-WorkBuddy-Model": model, "X-WorkBuddy-Requested": requested } : {};
+  };
 
-    if (wantsStream) {
-      if (!upstream.body) return res.end();
-      const reader = upstream.body.getReader();
-      const decoder = new TextDecoder();
-      const encoder = new TextEncoder();
-      const stream = createAnthropicStream({
-        model,
-        emit: (text) => {
-          if (alive(res)) {
-            try {
-              res.write(text);
-            } catch {}
-          }
-        },
-      });
-      // One ping every HEARTBEAT_MS for as long as the upstream is silent,
-      // not just the first interval: a model that pauses for minutes after
-      // some output still has to look alive to the client's idle timer.
-      const beat = () => {
-        if (!alive(res)) return;
-        try {
-          res.write("event: ping\ndata: {\"type\":\"ping\"}\n\n");
-        } catch {}
-      };
-      let heartbeat = setInterval(beat, HEARTBEAT_MS);
-      heartbeat.unref?.();
+  const deadline = arrivedAt + CHAIN_MAX_MS;
+  let written = 0;
+  // Same as handleChat: a compaction history too large for one request is
+  // summarized in pieces, and the merged summary is one ordinary answer.
+  const openaiBody = toOpenAIRequest(body);
+  const chunked = wantsStream && querySource(req) === "compact" && needsChunking(openaiBody);
+  try {
+    if (chunked) {
+      startEarlyHeartbeat();
+      let text;
       try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!alive(res)) {
-            stop.abort();
-            await reader.cancel().catch(() => {});
-            return;
-          }
-          stream.feed(decoder.decode(value, { stream: true }));
-        }
-        stream.feed(decoder.decode());
-        stream.end();
-      } catch (e) {
-        if (!isDisconnect(e) && alive(res)) {
-          stream.feed(`data: ${JSON.stringify({ error: { message: e.message } })}\n\n`);
-          stream.end();
-        }
+        text = await compactChunked(openaiBody, { signal: stop.signal, deadline });
       } finally {
-        clearInterval(heartbeat);
-        heartbeat = null;
+        stopEarlyHeartbeat();
+      }
+      if (!alive(res)) return;
+      const stream = createAnthropicStream({ model: body?.model ?? "", emit: (frame) => frames.push(frame) });
+      const frames = [];
+      stream.feed(`data: ${JSON.stringify({ id: "msg_" + randomBytes(12).toString("hex"), model: body?.model ?? "", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] })}\n\n`);
+      stream.feed(`data: ${JSON.stringify({ id: "", model: body?.model ?? "", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      stream.feed("data: [DONE]\n\n");
+      stream.end();
+      for (const frame of frames) {
+        if (!alive(res)) return;
+        res.write(frame);
+        written += frame.length;
       }
       if (alive(res)) res.end();
       return;
     }
-
-    const whole = await collectStream(upstream, { model });
-    if (model !== requested) whole.workbuddy = { requested, served: model, account: account?.label ?? "" };
-    const out = toAnthropicResponse(whole, { model });
-    if (alive(res)) sendJson(res, 200, out);
+    await withStallRetry(
+      async (until) => {
+        startEarlyHeartbeat();
+        try {
+          return await chatCompletion(openaiBody, { signal: stop.signal, deadline, until });
+        } finally {
+          stopEarlyHeartbeat();
+        }
+      },
+      async ({ res: upstream, model, requested, account }) => {
+        if (!wantsStream) {
+          const whole = await collectStream(upstream, { model });
+          if (model !== requested) whole.workbuddy = { requested, served: model, account: account?.label ?? "" };
+          const out = toAnthropicResponse(whole, { model });
+          if (alive(res)) sendJson(res, 200, out);
+          return;
+        }
+        if (!upstream.body) return res.end();
+        const reader = upstream.body.getReader();
+        const decoder = new TextDecoder();
+        // events of a compaction summary, held back until the answer is complete
+        let held = buffer ? [] : null;
+        const stream = createAnthropicStream({
+          model,
+          emit: (text) => {
+            if (!alive(res)) return;
+            if (held) {
+              held.push(text);
+              return;
+            }
+            try {
+              res.write(text);
+              written += text.length;
+            } catch {}
+          },
+        });
+        const release = () => {
+          if (!held) return;
+          const events = held;
+          held = null;
+          if (!events.length || !alive(res)) return;
+          try {
+            const out = Buffer.from(events.join(""));
+            res.write(out);
+            written += out.length;
+          } catch {}
+        };
+        // One ping every HEARTBEAT_MS for as long as the upstream is silent,
+        // not just the first interval: a model that pauses for minutes after
+        // some output still has to look alive to the client's idle timer.
+        const beat = () => {
+          if (!alive(res)) return;
+          try {
+            res.write("event: ping\ndata: {\"type\":\"ping\"}\n\n");
+          } catch {}
+        };
+        let heartbeat = setInterval(beat, HEARTBEAT_MS);
+        heartbeat.unref?.();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!alive(res)) {
+              stop.abort();
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            stream.feed(decoder.decode(value, { stream: true }));
+            if (held && Date.now() - arrivedAt >= COMPACT_BUFFER_MS) release();
+          }
+          stream.feed(decoder.decode());
+          stream.end();
+          release();
+        } catch (e) {
+          // a stalled upstream is reopened while nothing was written; otherwise
+          // the outer handler sends the error event
+          if (e?.stalled) throw e;
+          if (!isDisconnect(e) && alive(res)) {
+            stream.abort();
+            res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: e.message } })}\n\n`);
+          }
+        } finally {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+        if (alive(res)) res.end();
+      },
+      { canRetry: () => written === 0, deadline, signal: stop.signal },
+    );
   } catch (e) {
-    if (earlyHeartbeat) {
-      clearInterval(earlyHeartbeat);
-      earlyHeartbeat = null;
-    }
+    stopEarlyHeartbeat();
     if (isDisconnect(e)) return;
     if (e?.name === "AbortError" || stop.signal.aborted) return;
     const { status, body: errBody } = anthropicError(e);

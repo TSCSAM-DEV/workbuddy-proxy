@@ -151,9 +151,10 @@ if [ "${1:-}" = "--test" ]; then
   else
     echo "  control command MISSING"; exit 1
   fi
-  # every module the entry point imports must be in the package
+  # every module any module imports must be in the package (the entry point
+  # pulls compact.js in transitively, so checking index.js alone would miss it)
   missing=""
-  for m in $(grep -oE 'from "\./[a-z]+\.js"' "$SBOX/usr/lib/workbuddy-proxy/src/index.js" | sed 's|from "\./||; s|"||'); do
+  for m in $(cat "$SBOX"/usr/lib/workbuddy-proxy/src/*.js | grep -oE 'from "\./[a-z]+\.js"' | sed 's|from "\./||; s|"||' | sort -u); do
     [ -f "$SBOX/usr/lib/workbuddy-proxy/src/$m" ] || missing="$missing $m"
   done
   if [ -n "$missing" ]; then echo "  MISSING modules:$missing"; exit 1; fi
@@ -288,6 +289,33 @@ if [ "${1:-}" = "--test" ]; then
     echo "  the early headers contract FAILED"; rm -rf "$EHTMP"; exit 1
   fi
   rm -rf "$EHTMP"
+
+  # An upstream that falls silent mid-answer must not hold the stream until
+  # the harness's own ten-minute idle timer: the attempt ends, and a request
+  # that has delivered nothing is reopened.
+  echo
+  echo "==> checking the stream idle deadline"
+  SITMP="$(mktemp -d)"
+  if HOME="$SITMP" timeout 120 node "$HERE/test/stream-idle.mjs" >"$SITMP/out.log" 2>&1; then
+    sed 's/^/  /' "$SITMP/out.log"
+  else
+    sed 's/^/  /' "$SITMP/out.log"
+    echo "  the stream idle contract FAILED"; rm -rf "$SITMP"; exit 1
+  fi
+  rm -rf "$SITMP"
+
+  # A compaction history too large for one request is summarized in pieces:
+  # the cuts, the piece requests, the merge and its recursion.
+  echo
+  echo "==> checking the chunked compaction"
+  CCTMP="$(mktemp -d)"
+  if HOME="$CCTMP" WB_QUIET=1 timeout 120 node "$HERE/test/compact-chunks.mjs" >"$CCTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$CCTMP/out.log"
+  else
+    sed 's/^/  /' "$CCTMP/out.log"
+    echo "  the chunked compaction FAILED"; rm -rf "$CCTMP"; exit 1
+  fi
+  rm -rf "$CCTMP"
 
   echo "  all checks passed"
 fi

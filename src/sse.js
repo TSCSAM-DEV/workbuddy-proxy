@@ -101,6 +101,11 @@ export function createSseConverter({
   let pending = null;
   let active = null; // "reasoning" | "text" | "tool"
   let locked = false; // first event emitted; identity fields are fixed now
+  let began = false; // first frame carrying content: the answer itself has begun
+  let arrived = false; // first frame carrying content has ARRIVED from upstream
+  // how much of each kind has arrived, for whoever has to say why an answer
+  // that was given up on looked the way it did
+  const arrivedChars = { content: 0, reasoning: 0, tools: 0 };
   let id = "chatcmpl-" + hex(12);
   let modelId = String(model || "");
   let createdAt = 0;
@@ -128,6 +133,10 @@ export function createSseConverter({
     locked = true;
     try {
       emit(`data: ${JSON.stringify(j)}\n\n`);
+      // a bare role frame says the answer opened, not that it began: content
+      // is what proves the service is generating
+      const d = j?.choices?.[0]?.delta;
+      if (d && (d.content || d.reasoning_content || d.tool_calls)) began = true;
     } catch {
       closed = true;
     }
@@ -473,6 +482,18 @@ export function createSseConverter({
     const toolList = Array.isArray(d.tool_calls) && d.tool_calls.length ? d.tool_calls : null;
     if (toolList) for (const tc of toolList) pushTool(tc);
 
+    arrivedChars.reasoning += reasoning.length;
+    arrivedChars.content += hasContent ? d.content.length : 0;
+    arrivedChars.tools += toolList ? toolList.length : 0;
+
+    // The service has begun to answer with the first frame that carried
+    // anything — a reasoning token as much as a word of text or a tool call.
+    // This is about what ARRIVED: text can sit in the pending buffer for a
+    // while (an open <think> block, a batched flush), and `emitted` stays
+    // false until it is handed on. Keep-alive lines and a bare role frame
+    // carry nothing and do not count.
+    if (reasoning || hasContent || toolList) arrived = true;
+
     if (role && !roleSent) {
       if (!reasoning && !hasContent && !toolList) {
         flushPending();
@@ -609,6 +630,20 @@ export function createSseConverter({
     },
     get finished() {
       return closed;
+    },
+    // true once a frame carrying content has been handed to the client: the
+    // service is generating, and from here on a second attempt could not be
+    // spliced onto this one either
+    get emitted() {
+      return began;
+    },
+    // true once a frame carrying content has arrived from upstream, whether or
+    // not it has been handed on yet: the service is generating
+    get arrived() {
+      return arrived;
+    },
+    get counts() {
+      return arrivedChars;
     },
     get finishReason() {
       return finishReason;

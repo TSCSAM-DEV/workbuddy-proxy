@@ -1,3 +1,98 @@
+workbuddy-proxy (1.0.14) stable; urgency=medium
+
+  * /compact works again. A real 3.4 MB compaction, sent as one request,
+    had never been answered: of 54 attempts, 50 never received a first byte.
+    The service reads a whole prompt before it writes, and reading 3-4 MB
+    took longer than the 300 s the harness gives a model request. Three
+    consecutive live runs of that compaction now finish in 105-128 s with a
+    complete summary.
+  * The request window is 5 minutes (WB_CHAIN_MAX_MS), the harness's own
+    request timeout, and every budget is drawn from it, so the proxy always
+    answers before the harness would cut.
+  * A large compaction is summarised in pieces (src/compact.js). The history
+    is cut into pieces of WB_COMPACT_CHUNK_BYTES (never through a message);
+    every piece is summarised on its own, with no tools and without spending
+    credits; and the partial summaries are merged in one short request. The
+    merged summary reaches the harness as an ordinary streamed answer.
+    WB_COMPACT_CHUNK=0 sends a compaction as one request. The harness's own
+    instruction is taken out of the history first: a piece that read it as
+    part of the conversation summarised it, and the summary ended with the
+    instruction quoted back.
+  * The read that waits on the service no longer stops. The stream a
+    response is read through asks for its next chunk only once a chunk has
+    been handed on, and a read used to carry exactly one upstream chunk. So
+    whenever the last chunk to arrive completed nothing - half a frame, a
+    keep-alive line, a frame without a delta - the reading stopped there:
+    nothing was waiting on the service, the silence deadline was never
+    armed, and the request hung until its whole budget was gone. On live
+    runs that held one piece of every compaction for 90-150 s. A read now
+    goes on until it has handed something on, so exactly one read is always
+    waiting on the service (recordUsage in src/proxy.js).
+  * Keep-alive lines and a bare role frame are not "the answer has begun":
+    the first frame has to carry something. Until then a piece is given up
+    after WB_COMPACT_PIECE_HANG_MS (default 60 s).
+  * A piece that hangs is asked again on ANOTHER account before anything
+    else, because on live runs that is what was wrong; only a piece that
+    hangs twice is cut in two, and its halves are asked at the same time.
+    The merge gets the same retry. An account the service has refused (403,
+    code 11140) is ordered behind every other account instead of returning
+    to the front every ten minutes, where each request waited for a second
+    refusal.
+  * Fixing that order broke "another account": the selection returns only the
+    first tier of accounts that has one, so with the first account left out
+    and the next one in a later tier, nothing was left and the request
+    failed with "no usable account". Accounts left out are now taken out
+    before the tiers are formed (orderedAccounts).
+  * Pieces are spread over the accounts, two per live account at a time
+    (WB_COMPACT_PER_ACCOUNT), where before all four of a wave landed on the
+    first account and the second sat idle. The first account is still
+    preferred - it takes its two before the next is used - and ordinary
+    requests are unchanged.
+  * A piece that has begun to answer is given up on after
+    WB_COMPACT_PIECE_IDLE_MS (default 60 s) of silence, measured by the
+    stream and, as a second line, from the outside (watchSilence), so the
+    deadline does not depend on the reader. A piece that spent its whole
+    output budget on reasoning (finish_reason "length", no text) is asked
+    again and never cut: the size of the piece is not what went wrong.
+  * Every piece gets its share of the window. A piece, its retry and its
+    halves share one budget and never run past the pieces' share of the
+    window, which the merge needs.
+  * A piece's summary is kept to WB_COMPACT_SUMMARY_CHARS (default 4000),
+    so the final merge reads about 40 KB. The merge gets the harness's own
+    output budget, and one attempt of it is given WB_COMPACT_MERGE_MS
+    (default 110 s) at least and up to WB_COMPACT_MERGE_MAX_MS (default
+    150 s) while the window still has room for a retry after it.
+  * Three things made the pieces fail at first, each fixed and tested: a
+    piece's output budget of 4096 tokens was spent entirely on reasoning, so
+    a piece now gets 24000; a piece that ran out of time left its upstream
+    request running and the whole compaction waiting forever, so the cancel
+    now reaches the body reader; and in "credit" mode every piece was first
+    sent to the paid half of its pair, answered "credits exhausted", and
+    only then served by the zero-credit twin.
+  * New mid-stream deadline WB_STREAM_IDLE_MS (default 120000): once the
+    answer has begun, that much silence ends the attempt with one error frame
+    and [DONE]. A stalled request that has delivered nothing to the caller is
+    opened again (WB_STALL_RETRIES, default 1). An upstream connection that is
+    closed in the middle of an answer is treated the same way, where it used
+    to reach the caller as a final "terminated" error.
+  * A compaction summary (requests marked x-zcode-query-source: compact) is
+    held back until it is whole, so half a summary is never written over the
+    harness's context; WB_COMPACT_BUFFER=0 turns it off. The Anthropic
+    Messages surface gets the same deadline, retry and hold.
+  * Progress lines ("compact: ...") in the service journal trace one
+    compaction: how it was cut, every piece with its first-byte time, every
+    retry with what the piece had received, and the merge.
+  * New test suites test/stream-idle.mjs (mid-stream silence, half a frame
+    before the silence, cut connections, the request window) and
+    test/compact-chunks.mjs with test/compact-piece-timeout.mjs (the cuts,
+    the piece requests, the free mode, the merge, a hung piece asked again on
+    another account, a piece that hangs everywhere, keep-alive lines, pieces
+    spread over the accounts, and the reading that never stops);
+    build-deb.sh --test now runs twelve suites.
+  * Version 1.0.14.
+
+ -- tscsam <tscsam@users.noreply.github.com> Sun, 20 Dec 2026 00:00:00 +0000
+
 workbuddy-proxy (1.0.13) stable; urgency=medium
 
   * Compaction no longer drops the connection: a streamed request now gets

@@ -162,9 +162,15 @@ export function setChargeMode(mode) {
 // With mode "credit" and a model that costs credits, an account whose balance
 // is known to be empty is pushed to the back the same way, so the first
 // attempt lands on an account that can actually pay.
-export function orderedAccounts({ includeCooling = false, model = "", mode } = {}) {
+//
+// `skip` names accounts to leave out entirely. They are taken out BEFORE the
+// tiers are formed, not after: only the first tier that has anything is
+// returned, so filtering afterwards left nothing at all whenever the accounts
+// that were left sat in a later tier — an account merely resting, say — and the
+// request failed with "no usable account" while a usable one existed.
+export function orderedAccounts({ includeCooling = false, model = "", mode, skip } = {}) {
   const s = getStore();
-  const live = s.accounts.filter((a) => !a.disabled);
+  const live = s.accounts.filter((a) => !a.disabled && !skip?.has(a.id));
   const primary = live.find((a) => a.id === s.primaryId);
   const rest = live.filter((a) => a.id !== s.primaryId).sort((x, y) => x.savedAt - y.savedAt);
   const all = primary ? [primary, ...rest] : rest;
@@ -179,11 +185,17 @@ export function orderedAccounts({ includeCooling = false, model = "", mode } = {
   // like one whose bucket is spent: behind the ones that can, never dropped
   const cannotPay = (a) => (paidModel && !canCharge(a, m) ? true : false);
 
+  // An account whose sign-in the service has refused comes last, behind every
+  // account that is merely resting. It used to be only put on a cooldown, so
+  // every ten minutes it was tried again, refused again, and put back — and
+  // until then each request that landed on it waited for a refusal first.
+  const refused = (a) => a.needsLogin === true;
   const tiers = [
-    all.filter((a) => !resting(a) && !spent(a) && !cannotPay(a)),
-    all.filter((a) => !resting(a) && (spent(a) || cannotPay(a))),
-    all.filter((a) => resting(a) && !spent(a) && !cannotPay(a)),
-    all.filter((a) => resting(a) && (spent(a) || cannotPay(a))),
+    all.filter((a) => !refused(a) && !resting(a) && !spent(a) && !cannotPay(a)),
+    all.filter((a) => !refused(a) && !resting(a) && (spent(a) || cannotPay(a))),
+    all.filter((a) => !refused(a) && resting(a) && !spent(a) && !cannotPay(a)),
+    all.filter((a) => !refused(a) && resting(a) && (spent(a) || cannotPay(a))),
+    all.filter(refused),
   ];
   for (const t of tiers) if (t.length) return t;
   return all;
@@ -287,13 +299,15 @@ function ok(a) {
 
 // acquire waits for a request slot on one account. The release function must
 // be called when the upstream call has finished, whatever the outcome.
-async function acquire(a, signal) {
+// `limit` is how many requests this caller lets one account take at once; it
+// defaults to the pool's own maximum.
+async function acquire(a, signal, limit = MAX_INFLIGHT) {
   let g = gates.get(a.id);
   if (!g) {
     g = { active: 0, last: 0, queue: [] };
     gates.set(a.id, g);
   }
-  while (g.active >= MAX_INFLIGHT) {
+  while (g.active >= limit) {
     // a cancel must not leave this request queued for a slot nobody will use
     await new Promise((resolve, reject) => {
       if (signal?.aborted) {
@@ -336,6 +350,49 @@ async function acquire(a, signal) {
   };
 }
 
+// roomOf answers whether an account can take a request right now under the
+// caller's limit, without waiting.
+export function roomOf(a, limit = MAX_INFLIGHT) {
+  const g = gates.get(a.id);
+  return !g || g.active < limit;
+}
+
+// waitForRoom resolves as soon as any of the accounts releases a slot, or
+// rejects when the caller cancels. It is what lets a caller with a limit of
+// its own try every account first and wait only when all of them are full.
+function waitForRoom(list, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    const wakes = [];
+    const done = () => {
+      for (const w of wakes) w();
+      signal?.removeEventListener("abort", onCancel);
+      resolve();
+    };
+    const onCancel = () => {
+      for (const w of wakes) w();
+      reject(abortError());
+    };
+    for (const a of list) {
+      let g = gates.get(a.id);
+      if (!g) {
+        g = { active: 0, last: 0, queue: [] };
+        gates.set(a.id, g);
+      }
+      const wake = () => done();
+      g.queue.push(wake);
+      // forgotten once it has fired or is no longer wanted
+      wakes.push(() => {
+        const at = g.queue.indexOf(wake);
+        if (at !== -1) g.queue.splice(at, 1);
+      });
+    }
+    signal?.addEventListener("abort", onCancel, { once: true });
+  });
+}
+
+const abortError = () => Object.assign(new Error("request cancelled"), { name: "AbortError" });
+
 // ---------------------------------------------------------------------------
 // token freshness
 // ---------------------------------------------------------------------------
@@ -373,8 +430,11 @@ async function usable(a) {
 // candidates returns the accounts to try, in order, already renewed where
 // needed. Use it as: for each candidate, attempt the call; on a retryable
 // failure mark it and move to the next candidate.
-export async function candidates({ model = "", mode } = {}) {
-  const list = orderedAccounts({ model, mode });
+// `skip` names accounts this call must not use: a piece of a compaction that
+// hung on one of them is asked again without it, so the retry really lands on
+// another account instead of on the same one.
+export async function candidates({ model = "", mode, skip } = {}) {
+  const list = orderedAccounts({ model, mode, skip });
   const out = [];
   for (const a of list) {
     try {
@@ -396,11 +456,23 @@ export async function candidates({ model = "", mode } = {}) {
 //
 // Pass `model` so a model-level allowance failure is recorded against that
 // model on that account instead of resting the whole account.
-export async function runWithFallback(fn, { onAttempt, model = "", signal, mode } = {}) {
-  const list = await candidates({ model, mode });
+//
+// `inflight` is a limit of the caller's on how many of its requests one
+// account may take at once. The order of the accounts stays what it is — the
+// first is still preferred — but an account that is full under that limit is
+// tried after the ones that have room, instead of holding the request in its
+// queue while another account sits idle. Only when every account is full does
+// the request wait, for the first slot any of them releases.
+export async function runWithFallback(fn, { onAttempt, model = "", signal, mode, skip, inflight } = {}) {
+  const list = await candidates({ model, mode, skip });
   if (!list.length) {
     throw new WBError("no usable account; open /login and sign in", 0, 401);
   }
+  // the accounts that can take a request now come first; the full ones follow
+  // in their own order, so a full account is still used when the others fail
+  const arrange = () => (inflight ? [...list.filter((a) => roomOf(a, inflight)), ...list.filter((a) => !roomOf(a, inflight))] : list);
+  if (inflight && !list.some((a) => roomOf(a, inflight))) await waitForRoom(list, signal);
+  const order = arrange();
 
   let lastErr = null;
   // A transport failure is retried once on the same account before the next
@@ -409,7 +481,7 @@ export async function runWithFallback(fn, { onAttempt, model = "", signal, mode 
   // whole account on it would end the request for no reason.
   const retried = new Set();
 
-  next: for (const a of list) {
+  next: for (const a of order) {
     for (;;) {
       let release = () => {};
       try {
@@ -418,7 +490,7 @@ export async function runWithFallback(fn, { onAttempt, model = "", signal, mode 
           e.name = "AbortError";
           throw e;
         }
-        release = await acquire(a, signal);
+        release = await acquire(a, signal, inflight ?? MAX_INFLIGHT);
         onAttempt?.(a);
         const result = await fn(a);
         a.requests = (a.requests || 0) + 1;

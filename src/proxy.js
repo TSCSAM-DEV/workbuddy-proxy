@@ -515,22 +515,112 @@ const FIRST_BYTE_MAX_MS = Number(process.env.WB_FIRST_BYTE_MAX_MS ?? 180000);
 // The service spends roughly a second of prefill per few kilobytes of prompt, so
 // the budget grows with the work the request actually contains: a short chat
 // waits half a minute, a project context waits minutes. The cap keeps a truly
-// dead socket from holding the caller forever.
+// dead socket from holding the caller forever. Of 2 600 measured answers the
+// slowest first frame took 173 s, so none of them was ever cut.
 function firstByteBudget(body) {
   const size = Buffer.byteLength(JSON.stringify(body?.messages ?? ""));
   return Math.min(FIRST_BYTE_MAX_MS, FIRST_BYTE_MIN_MS + Math.round(size / 4096) * 1000);
 }
 
-// The whole chain — every model, every account — shares one ceiling, so a
-// request that cannot be served fails in bounded time instead of spending a full
-// budget on each of a dozen combinations.
-const CHAIN_MAX_MS = Number(process.env.WB_CHAIN_MAX_MS ?? 8 * 60 * 1000);
+// The whole chain — every model, every account, every reopened attempt — shares
+// one ceiling, so a request that cannot be served fails in bounded time instead
+// of spending a full budget on each of a dozen combinations.
+//
+// 5 minutes is not an arbitrary choice: it is the request timeout of the
+// harness this proxy serves — ZCode gives every model request 300 s and cuts
+// the connection when it fires. Of 26 failed compactions, 17 ended at exactly
+// 300.7–307 s: the proxy was still waiting for the service, and the harness's
+// timer, not the proxy's, ended the request. So every budget here is drawn from
+// this one and stays inside it: a request the proxy ends a little earlier is
+// retried by the harness, and one the harness cuts is simply lost.
+export const CHAIN_MAX_MS = Number(process.env.WB_CHAIN_MAX_MS ?? 5 * 60 * 1000);
+
+// How long an answer that has already begun may stay silent before the attempt
+// is given up. The service sometimes accepts a request, streams part of it and
+// then never sends another byte: no error, no close, nothing. The socket looked
+// alive from here, so the proxy held it open forever, and a client's own idle
+// timer — ZCode's is ten minutes and counts model events, not keep-alive
+// comments — was the only thing that ended it. A model generating text sends a
+// frame many times a second; the longest healthy pause seen in 2 600 measured
+// answers was 93 s, and this is 120.
+const STREAM_IDLE_MS = Number(process.env.WB_STREAM_IDLE_MS ?? 120000);
+
+// A stalled attempt is opened again at most this many times when nothing has
+// reached the caller yet.
+const STALL_RETRIES = Number(process.env.WB_STALL_RETRIES ?? 1);
 
 const abortError = () => {
   const e = new Error("request cancelled");
   e.name = "AbortError";
   return e;
 };
+
+// isBodyCut answers whether an error is the upstream connection ending in the
+// middle of the answer: the service closed the socket, or the network dropped
+// it, after the headers were sent. Node reports this as a bare TypeError
+// ("terminated", or "fetch failed" with UND_ERR_SOCKET / UND_ERR_CLOSED under
+// .cause), which matched none of the transport patterns, so it reached the
+// caller as a final error instead of reopening a request that had delivered
+// nothing yet.
+function isBodyCut(e) {
+  if (!e || e.name === "AbortError" || e?.stalled) return false;
+  if (/^terminated$/i.test(String(e.message || "").trim())) return true;
+  for (let cur = e, depth = 0; cur && depth < 5; cur = cur.cause, depth++) {
+    if (cur.code === "UND_ERR_SOCKET" || cur.code === "UND_ERR_CLOSED") return true;
+  }
+  return false;
+}
+
+// stallError reports a silence the proxy measured itself. `stalled` marks it as
+// a fault of the moment rather than of the request: a caller that has passed
+// nothing on yet may simply open the request again.
+function stallError(ms, phase) {
+  const e = new WBError(
+    `WorkBuddy stopped answering: no data for ${Math.round(ms / 1000)} s ${phase}`,
+    "stream_stalled",
+    504,
+    true,
+  );
+  e.stalled = true;
+  return e;
+}
+
+// cutError is a connection that ended mid-answer, in the shape a caller can
+// act on: a 502 marked `stalled`, so it is reopened like a measured silence.
+function cutError(cause) {
+  const e = new WBError("WorkBuddy closed the connection while answering", "stream_stalled", 502, true);
+  e.stalled = true;
+  e.cause = cause;
+  return e;
+}
+
+// withStallRetry answers a request through `open` and `read`. When the upstream
+// falls silent and `canRetry` says the caller has seen nothing of this attempt,
+// the request is opened once more instead of being failed: a stalled generation
+// is the service's bad moment, and the same request usually answers at once.
+// Once anything has been handed to the caller, a second attempt could not be
+// spliced onto it, so the stall is passed on as an error. Each attempt gets its
+// own deadline: an equal share of the time left, so that one more attempt still
+// fits after it — a retry that starts with nothing left of the harness's window
+// would be cut by the harness, not answered.
+export async function withStallRetry(
+  open,
+  read,
+  { canRetry = () => true, deadline, signal, max = STALL_RETRIES } = {},
+) {
+  for (let tries = 0; ; tries += 1) {
+    const left = deadline ? deadline - Date.now() : Infinity;
+    const after = Math.max(1, max - tries + 1);
+    const until = Number.isFinite(left) ? Date.now() + left / after : undefined;
+    const handle = await open(until);
+    try {
+      return await read(handle);
+    } catch (e) {
+      const rest = deadline ? deadline - Date.now() : Infinity;
+      if (!e?.stalled || tries >= max || rest <= 0 || signal?.aborted || !canRetry()) throw e;
+    }
+  }
+}
 
 // sleep waits, but a client cancel ends the wait at once instead of holding the
 // request (and its upstream slot) for the rest of the interval.
@@ -574,15 +664,53 @@ function parseError(text, res) {
 // also rebuilt by the converter in sse.js, so the client receives clean chunks:
 // one block per output kind, a constant id and model, no empty placeholders,
 // tool arguments in order, and exactly one finish and one [DONE].
-function recordUsage(upstream, account, model, { reasoningFormat = "field" } = {}) {
+//
+// With `idle` ({ firstMs, idleMs, abort }) every upstream read is bounded: the
+// first frame of the answer may take firstMs (a large prompt is prefilled
+// before anything is emitted), and once the answer has begun, idleMs of silence
+// ends the attempt. The deadline covers connect and headers only up to here, so
+// without this a service that went quiet halfway held the stream open forever.
+//
+// With `signal`, the caller's cancel reaches the body too. Once chatCompletion
+// has returned, the pool has released the account and nothing else is listening
+// to that signal: a reader of the body — collectStream in the chunked
+// compaction — would otherwise wait on a stream nobody was going to end.
+function recordUsage(upstream, account, model, { reasoningFormat = "field", idle = null, signal = null, onFirstByte = null } = {}) {
   if (!upstream.body) return upstream;
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
+  // What has arrived so far. A piece that is given up on reports it, and the
+  // chunked compaction measures a piece's silence from it (see watchSilence
+  // in compact.js): bytes and reads are what came, frames what was handed on.
+  const stats = { bytes: 0, frames: 0, content: 0, reasoning: 0, lastAt: 0, pulls: 0, started: 0, ended: 0 };
   let usage = null;
   let settled = false;
   let cancelled = false;
   let ctrl = null;
+  // the first frame has until this moment; later gaps are measured from the last byte
+  const firstBy = idle ? Date.now() + idle.firstMs : 0;
+  // the caller cancelling ends the upstream read with an error, not with an
+  // empty answer: whoever is reading must learn that this answer was abandoned
+  const onAbort = () => {
+    if (cancelled || settled) return;
+    cancelled = true;
+    conv.abort();
+    settle();
+    reader.cancel(signal.reason).catch(() => {});
+    try {
+      ctrl?.error(signal.reason ?? abortError());
+    } catch {}
+    try {
+      idle?.abort?.();
+    } catch {}
+  };
+  if (signal) {
+    if (signal.aborted) {
+      // already cancelled before the body was read: nothing is handed on
+      cancelled = true;
+    } else signal.addEventListener("abort", onAbort, { once: true });
+  }
 
   const settle = () => {
     if (settled) return;
@@ -604,6 +732,7 @@ function recordUsage(upstream, account, model, { reasoningFormat = "field" } = {
     reasoningFormat,
     emit: (text) => {
       if (!ctrl || cancelled) return;
+      stats.frames += 1;
       try {
         ctrl.enqueue(encoder.encode(text));
       } catch {}
@@ -613,13 +742,74 @@ function recordUsage(upstream, account, model, { reasoningFormat = "field" } = {
     },
   });
 
+  // readNext waits for the next upstream frame under the silence deadline. The
+  // first frame's budget is a total, not an idle gap: a service that keeps
+  // sending comment lines without ever answering must still run out of time.
+  async function readNext() {
+    if (!idle) return reader.read();
+    const budget = conv.arrived ? idle.idleMs : firstBy - Date.now();
+    if (budget <= 0) throw stallError(idle.firstMs, "before it began");
+    let timer = null;
+      const lapse = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(stallError(budget, conv.arrived ? "after it began" : "before it began")), budget);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([reader.read(), lapse]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const body = new ReadableStream({
     start(controller) {
       ctrl = controller;
+      // cancelled before the body was ever read: the reader must not hang
+      if (cancelled) {
+        try {
+          controller.error(signal?.reason ?? abortError());
+        } catch {}
+      }
     },
     async pull(controller) {
+      stats.started += 1;
       try {
-        const { done, value } = await reader.read();
+        await readChunk(controller);
+      } finally {
+        stats.ended += 1;
+      }
+    },
+    cancel(reason) {
+      cancelled = true;
+      conv.abort();
+      settle();
+      return reader.cancel(reason).catch(() => {});
+    },
+  });
+
+  // readChunk is the body of `pull`: it reads upstream into the converter and
+  // the stream the caller reads, until this pull has handed something on.
+  //
+  // It reads on past a chunk that completes no frame. The stream asks for the
+  // next pull only once a pull has enqueued something — a pull that enqueues
+  // nothing is not repeated — so a read that produced nothing used to be the
+  // last one: nothing then waited for the next chunk, the silence deadline
+  // inside it was never armed, and the answer hung until its whole budget was
+  // gone. On live runs that held one piece of every compaction for 90–150 s:
+  // the service's last chunk was half a frame, or a frame without a delta.
+  // Reading on inside the pull keeps exactly one read waiting on upstream,
+  // which is what the silence deadline needs.
+  async function readChunk(controller) {
+    const framesBefore = stats.frames;
+    for (;;) {
+      // a cancel that arrived between two frames ends the read here, without
+      // asking upstream for another frame
+      if (cancelled) {
+        settle();
+        return;
+      }
+      try {
+        const { done, value } = await readNext();
         if (cancelled) return;
         if (done) {
           conv.feed(decoder.decode());
@@ -631,9 +821,67 @@ function recordUsage(upstream, account, model, { reasoningFormat = "field" } = {
           return;
         }
         conv.feed(decoder.decode(value, { stream: true }));
+        stats.pulls += 1;
+        stats.bytes += value?.length ?? 0;
+        stats.lastAt = Date.now();
+        stats.content = conv.counts.content;
+        stats.reasoning = conv.counts.reasoning;
+        // The answer has begun at the first frame that carried something — a
+        // reasoning token as much as a word of text. It is reported once, so
+        // a caller can tell a slow answer from a hung one: a service that sent
+        // its headers and a few keep-alive lines and then fell silent has not
+        // begun, however many bytes arrived.
+        if (conv.arrived && onFirstByte) {
+          onFirstByte();
+          onFirstByte = null;
+        }
+        // this pull has handed something on (now, or by a flush while it
+        // waited): the stream will ask for the next one
+        if (stats.frames > framesBefore) return;
+        // nothing yet: read on rather than end a pull that enqueued nothing
       } catch (e) {
         if (cancelled) {
           settle();
+          return;
+        }
+        if (e?.stalled) {
+          // The answer is over: the generation is not coming back, so its
+          // socket is dropped now rather than when the service notices. The
+          // failure is handed on as a rejection, not as frames, because the
+          // caller may still be able to open the request again — unless this
+          // stream already delivered its [DONE], in which case nothing is wrong.
+          try {
+            idle.abort?.(e);
+          } catch {}
+          settle();
+          reader.cancel().catch(() => {});
+          try {
+            if (conv.finished) controller.close();
+            else controller.error(e);
+          } catch {}
+          return;
+        }
+        // The connection ended in the middle of the answer. That is the
+        // moment's fault, not the request's, so it is handed on exactly like a
+        // measured silence: while nothing of the answer has been emitted, as a
+        // rejection, so the caller may open the request again; once something
+        // was emitted, as an error frame after the frames already received.
+        if (isBodyCut(e)) {
+          try {
+            idle.abort?.(e);
+          } catch {}
+          e = cutError(e);
+        }
+        if (e?.stalled) {
+          try {
+            idle.abort?.(e);
+          } catch {}
+          settle();
+          reader.cancel().catch(() => {});
+          try {
+            if (conv.finished) controller.close();
+            else controller.error(e);
+          } catch {}
           return;
         }
         // A client abort writes nothing; any other failure becomes one
@@ -645,25 +893,27 @@ function recordUsage(upstream, account, model, { reasoningFormat = "field" } = {
         try {
           controller.close();
         } catch {}
+        return;
       }
-    },
-    cancel(reason) {
-      cancelled = true;
-      conv.abort();
-      settle();
-      return reader.cancel(reason).catch(() => {});
-    },
-  });
+    }
+  }
 
   const headers = new Headers(upstream.headers);
   headers.delete("content-length");
   headers.delete("content-encoding");
   headers.set("content-type", "text/event-stream; charset=utf-8");
-  return new Response(body, {
+  const recorded = new Response(body, {
     status: upstream.status,
     statusText: upstream.statusText,
     headers,
   });
+  recorded.stats = stats;
+  return recorded;
+}
+
+// requestedModelOf is the model a request names, without its reasoning suffix.
+function requestedModelOf(body) {
+  return reasoningFormat(body?.model ?? "").model;
 }
 
 // chainFor builds the order of models to try for one request; see
@@ -682,7 +932,7 @@ function chainFor(requested, mode = chargeMode()) {
 // of first. When every account is out, the other zero-credit models of the plan
 // and then the site's free/paid twin are offered, because each of them draws on
 // a separate allowance.
-export async function chatCompletion(rawBody, { signal } = {}) {
+export async function chatCompletion(rawBody, { signal, deadline, until, mode: modeWanted, onFirstByte, idleMs, skip, onAttempt, inflight } = {}) {
   // Model input/output limits come from the signed-in plan's /v3/config.
   // Load them before normalization so a large first request can be budgeted
   // without waiting for the user to visit the models page first. Config is
@@ -708,7 +958,16 @@ export async function chatCompletion(rawBody, { signal } = {}) {
   if (!Array.isArray(body.messages) || !body.messages.length) throw new WBError("messages is required", 0, 400);
 
   const requested = body.model;
-  const mode = chargeMode();
+  // `mode` lets a caller hold one request to a stricter policy than the
+  // dashboard's: the chunked compaction asks every piece in "free", because a
+  // piece is the proxy's own request and must not spend the account's credits
+  // on work the zero-credit twin does just as well.
+  // A request held to "free" whose model has no zero-credit twin would have
+  // nothing to send; it falls back to the dashboard's policy rather than fail,
+  // because the caller asked for that model and it can be served.
+  const mode = modeWanted === "free" && !fallbackChain(requestedModelOf(rawBody), { twin: true, mode: "free" }).length
+    ? chargeMode()
+    : modeWanted ?? chargeMode();
   // In "free" mode a model that costs credits is never sent upstream: only a
   // zero-credit twin of it is offered. When it has none there is nothing to
   // try, and the caller is told why instead of being charged.
@@ -723,14 +982,17 @@ export async function chatCompletion(rawBody, { signal } = {}) {
   // Every attempt in the chain draws from this one budget. A stall spends a
   // whole first-byte budget on one account, so without a ceiling a prompt that
   // cannot be served would walk every account of every model and hold the
-  // caller for the sum of all of them.
-  const chainDeadline = Date.now() + CHAIN_MAX_MS;
+  // caller for the sum of all of them. A caller that reopens a stalled request
+  // passes its own deadline, so the reopened attempt shares the same ceiling;
+  // `until` is the share of it this one attempt may use.
+  const chainDeadline = deadline ?? Date.now() + CHAIN_MAX_MS;
+  const attemptEnd = Math.min(chainDeadline, until ?? chainDeadline);
   // 0 means the chain is out of time and no attempt may start. The floor of
   // five seconds is only for an attempt that still has time left: applying it
   // past the deadline let the chain keep starting attempts indefinitely, which
   // is how a 10-minute silence was possible with an 8-minute ceiling.
   const budgetFor = (b) => {
-    const left = chainDeadline - Date.now();
+    const left = Math.min(chainDeadline, attemptEnd) - Date.now();
     if (left <= 0) return 0;
     return Math.min(firstByteBudget(b), left);
   };
@@ -800,12 +1062,16 @@ export async function chatCompletion(rawBody, { signal } = {}) {
               total.abort(why);
             }, 20 * 60 * 1000);
             totalTimer.unref?.();
+            // `live` is the one handle that outlives the headers: once the
+            // answer has begun, only it can still drop a generation that falls
+            // silent halfway (recordUsage holds it).
+            const live = new AbortController();
             try {
               const res = await fetch(chatUrl(), {
                 method: "POST",
                 headers: chatHeaders(a, ids),
                 body: JSON.stringify(attempt),
-                signal: AbortSignal.any([guard, total.signal]),
+                signal: AbortSignal.any([guard, total.signal, live.signal]),
               });
               if (!res.ok) throw parseError(await res.text().catch(() => ""), res);
               // A 200 with a JSON body is an error envelope, not a stream: it
@@ -817,16 +1083,29 @@ export async function chatCompletion(rawBody, { signal } = {}) {
                 err.status = 502;
                 throw err;
               }
-              return { res, account: a };
+              return { res, live };
             } finally {
               clearTimeout(deadline);
               clearTimeout(totalTimer);
             }
           },
-          { model, signal, mode },
+          { model, signal, mode, skip, onAttempt, inflight },
         );
         return {
-          res: recordUsage(result.res, result.account, model, { reasoningFormat: fmt.format }),
+          res: recordUsage(result.res, result.account, model, {
+            reasoningFormat: fmt.format,
+            signal,
+            onFirstByte,
+            // the first frame gets the same budget as the headers did, but
+            // never more than this attempt has left: the service answers a
+            // large prompt with headers at once and its content only after
+            // the prefill, which takes just as long
+            idle: {
+              firstMs: Math.max(1000, budgetFor(attempt)),
+              idleMs: idleMs ?? STREAM_IDLE_MS,
+              abort: () => result.live.abort(),
+            },
+          }),
           body: attempt,
           model,
           requested,
@@ -936,6 +1215,9 @@ export async function collectStream(res, { model: echo = "" } = {}) {
       // an upstream failure in the middle of the answer must not be returned
       // as a quietly truncated success
       const err = new WBError(j.error.message || "upstream error", j.error.code ?? 0, Number(j.error.status) || 502, true);
+      // the error frame carries the proxy's own mark for "the moment's fault":
+      // a reader that has passed nothing on may open the request again
+      if (j.error.code === "stream_stalled") err.stalled = true;
       throw err;
     }
     handle(j);

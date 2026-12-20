@@ -11,7 +11,7 @@ import { creditInfo, poolCredits } from "./credits.js";
 import { storeFile } from "./store.js";
 
 // shown on the About page and in the startup banner
-export const APP_VERSION = "1.0.13";
+export const APP_VERSION = "1.0.14";
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -990,7 +990,7 @@ ${tabPanels}
       <div class="k">Brief wait</div><div>if the allowance returns within fifteen seconds, the request waits rather than failing</div>
       <div class="k">Answer header</div><div class="mono">X-WorkBuddy-Model names the model that answered when it differs from the one requested</div>
     </div>
-    <p class="note">Environment variables: <span class="mono">WB_TWIN=0</span> turns the stand-in model off, <span class="mono">WB_WAIT_MAX</span> sets the wait budget in milliseconds, <span class="mono">REASONING_FORMAT=tag</span> or a <span class="mono">:think-tag</span> model suffix streams reasoning inside a single <span class="mono">&lt;think&gt;…&lt;/think&gt;</span> block for older harnesses, and <span class="mono">WB_HEARTBEAT_MS</span> tunes the SSE keep-alive interval.</p>
+    <p class="note">Environment variables: <span class="mono">WB_TWIN=0</span> turns the stand-in model off, <span class="mono">WB_WAIT_MAX</span> sets the wait budget in milliseconds, <span class="mono">REASONING_FORMAT=tag</span> or a <span class="mono">:think-tag</span> model suffix streams reasoning inside a single <span class="mono">&lt;think&gt;…&lt;/think&gt;</span> block for older harnesses, and <span class="mono">WB_HEARTBEAT_MS</span> tunes the SSE keep-alive interval, <span class="mono">WB_STREAM_IDLE_MS</span> is how much silence after the answer began ends the attempt, <span class="mono">WB_COMPACT_CHUNK=0</span> sends large compactions as one request instead of in pieces, and <span class="mono">WB_COMPACT_BUFFER=0</span> streams compaction summaries live instead of holding them until they are whole.</p>
   </div>
 </details>
 

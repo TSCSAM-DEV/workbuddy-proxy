@@ -46,7 +46,7 @@ whole thing is plain Node.js with the standard library.
 Debian and Ubuntu, one command:
 
 ```bash
-sudo apt install ./workbuddy-proxy_1.0.13_all.deb
+sudo apt install ./workbuddy-proxy_1.0.14_all.deb
 ```
 
 Any distribution, with the self-contained installer:
@@ -62,7 +62,7 @@ started, and the panel address is printed.
 
 ### Windows 10 and 11
 
-Unpack `workbuddy-proxy_1.0.13_windows.zip` and run:
+Unpack `workbuddy-proxy_1.0.14_windows.zip` and run:
 
 ```text
 install.cmd
@@ -113,6 +113,61 @@ request gets its headers at once and a keep-alive comment is sent every
 `WB_HEARTBEAT_MS` while the upstream is still prefilling, so a large
 compaction prompt does not trip the client's own headers timeout.
 
+The whole request has a five-minute window (`WB_CHAIN_MAX_MS`), because that
+is what ZCode itself gives every model request before it cuts the connection;
+every deadline in the proxy fits inside it, so the proxy always answers first.
+An upstream that falls silent is not waited on forever: once the answer has
+begun, `WB_STREAM_IDLE_MS` of silence (default 120000) ends the attempt with
+one error frame and `[DONE]`, and a request that has delivered nothing yet is
+opened once more before it fails (`WB_STALL_RETRIES`). The same applies when
+the service closes the connection in the middle of an answer.
+
+### Compacting a large conversation
+
+The service reads a prompt completely before it writes anything, and for a
+compaction — several megabytes of history — that took longer than the window,
+so no answer ever arrived. The proxy now does the work in pieces. The history
+is cut into pieces of about 400 KB, never through a message; each piece is
+summarised on its own, with no tools and always on the zero-credit model, so a
+compaction spends no credits; and the partial summaries are merged in one short
+request whose result reaches the client as an ordinary answer. The harness's
+own instruction is taken out of the history first: a piece that read it as
+part of the conversation summarised it, and the summary ended with the
+instruction quoted back.
+
+Each piece has two deadlines. If nothing has arrived after a minute, the piece
+is treated as hung. If writing has begun and then falls silent for a minute,
+the piece is given up on. In both cases the piece is asked again on ANOTHER
+account before anything else, because on live runs that is what was wrong;
+only a piece that hangs twice is cut in two, and its halves are asked at the
+same time. The final merge gets the same retry.
+
+Pieces are spread over the accounts, two per account at a time. The first
+account is still preferred and takes the first two; ordinary requests are
+unchanged.
+
+Reading a piece's answer never stops without reason. If the last chunk to
+arrive completes no frame, the reading goes on, so one read is always waiting
+on the service and the silence deadline works. That was what held one piece of
+every compaction for 90–150 s on live runs.
+
+```text
+WB_COMPACT_CHUNK=0               send a compaction as one request again
+WB_COMPACT_CHUNK_BYTES=393216    size of one piece
+WB_COMPACT_PER_ACCOUNT=2         pieces one account is asked at once
+WB_COMPACT_PIECE_HANG_MS=60000   wait for a piece's first content
+WB_COMPACT_PIECE_IDLE_MS=60000   silence after a piece began writing
+WB_COMPACT_SUMMARY_CHARS=4000    how much of a piece's summary is kept
+WB_COMPACT_MERGE_BYTES=65536     most the final merge is asked to read
+WB_COMPACT_MERGE_MS=110000       least time one attempt of the merge is given
+WB_COMPACT_MERGE_MAX_MS=150000   most, while the window has room for a retry
+```
+
+A compaction summary (a request marked `x-zcode-query-source: compact`) is
+held back until it is whole, so half a summary is never written over the
+harness's context; the hold ends by itself when the request window is spent
+(`WB_COMPACT_BUFFER_MS`), and `WB_COMPACT_BUFFER=0` turns it off.
+
 ## How capacity is handled
 
 WorkBuddy meters each model separately, per account, and answers a spent
@@ -135,6 +190,10 @@ WB_WAIT_MAX=15000      the wait budget in milliseconds
 WB_STREAM_FLUSH_MS=30  merge consecutive same-kind stream deltas for this many milliseconds
 REASONING_FORMAT=tag   wrap the reasoning phase in one <think> block for older harnesses
 WB_HEARTBEAT_MS=15000  SSE keep-alive comment interval while the model is silent
+WB_STREAM_IDLE_MS=120000  silence after the answer began that ends the attempt
+WB_STALL_RETRIES=1  how often a stalled request that delivered nothing is reopened
+WB_CHAIN_MAX_MS=300000  the whole request window; the harness cuts at 300 s, so this stays under it
+WB_COMPACT_BUFFER_MS=300000  how long a compaction summary may be held back
 ```
 
 ### Credit usage switch

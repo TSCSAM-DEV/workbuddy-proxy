@@ -229,6 +229,83 @@ function check(name, ok, detail) {
   check("isTransportError classifies correctly", wrong.length === 0, wrong.length ? "wrong: " + wrong.join(", ") : `${cases.length} cases`);
 }
 
+// 8. an account the service has refused stays behind the others
+//
+// A refused sign-in used to be only a cooldown: after ten minutes the account
+// was back at the front of the order, every request that landed on it waited
+// for a second refusal, and the account was put on cooldown again. It is
+// ordered behind every account that can still answer, resting ones included.
+{
+  const now = Date.now();
+  writeFileSync(storePath, JSON.stringify({
+    version: 2,
+    apiKey: "test-key",
+    primaryId: "refused",
+    chargeMode: "prefer",
+    accounts: [
+      { id: "refused", label: "refused", uid: "u0", access: "t", refresh: "r", savedAt: 1, needsLogin: true, cooldownUntil: now - 1000, expires: now + 3600e3 },
+      { id: "resting", label: "resting", uid: "u1", access: "t", refresh: "r", savedAt: 2, needsLogin: false, cooldownUntil: now + 60000, expires: now + 3600e3 },
+      { id: "ready", label: "ready", uid: "u2", access: "t", refresh: "r", savedAt: 3, needsLogin: false, cooldownUntil: 0, expires: now + 3600e3 },
+    ],
+  }));
+  // orderedAccounts returns the first tier that has an account in it
+  const p = await load();
+  const order = p.orderedAccounts().map((a) => a.label);
+  check("a refused account is not chosen while another account can answer", order.length === 1 && order[0] === "ready", order.join(" -> "));
+  // the ready one gone: the account that is merely resting is still preferred
+  p.getStore().accounts = p.getStore().accounts.filter((a) => a.label !== "ready");
+  const restingOrder = p.orderedAccounts().map((a) => a.label);
+  check("a refused account comes behind one that is merely resting", restingOrder.length === 1 && restingOrder[0] === "resting", restingOrder.join(" -> "));
+  // the resting one gone too: the refused one is still offered, because the
+  // user may have signed in again since
+  p.getStore().accounts = p.getStore().accounts.filter((a) => a.label !== "resting");
+  const last = p.orderedAccounts().map((a) => a.label);
+  check("a refused account is still offered when it is the only one left", last.length === 1 && last[0] === "refused", last.join(" -> "));
+}
+
+// 9. an account left out with `skip` is taken out before the tiers are formed
+//
+// Only the first tier that has an account is returned. A caller that leaves
+// one account out — a piece of a compaction asked again on another account —
+// used to have it filtered from that one tier, so whenever the remaining
+// accounts sat in a later tier (merely resting, say) nothing was left and the
+// request failed with "no usable account" while a usable one existed. This
+// is what ended a live compaction after 185 s.
+{
+  const now = Date.now();
+  writeFileSync(storePath, JSON.stringify({
+    version: 2,
+    apiKey: "test-key",
+    primaryId: "ready",
+    chargeMode: "prefer",
+    accounts: [
+      { id: "ready", label: "ready", uid: "u0", access: "t", refresh: "r", savedAt: 1, needsLogin: false, cooldownUntil: 0, expires: now + 3600e3 },
+      { id: "resting", label: "resting", uid: "u1", access: "t", refresh: "r", savedAt: 2, needsLogin: false, cooldownUntil: now + 60000, expires: now + 3600e3 },
+      { id: "refused", label: "refused", uid: "u2", access: "t", refresh: "r", savedAt: 3, needsLogin: true, cooldownUntil: 0, expires: now + 3600e3 },
+    ],
+  }));
+  const p = await load();
+  // the ready account is the first tier on its own; the resting one is the next
+  const plain = p.orderedAccounts().map((a) => a.label);
+  check("without a skip the ready account is the first tier", plain.length === 1 && plain[0] === "ready", plain.join(" -> "));
+  // leaving the ready one out: the tier after it is what is left
+  const skipReady = p.orderedAccounts({ skip: new Set(["ready"]) }).map((a) => a.label);
+  check("an account left out is replaced by the next tier, not by nothing", skipReady.length === 1 && skipReady[0] === "resting", skipReady.join(" -> "));
+  const both = p.orderedAccounts({ skip: new Set(["ready", "resting"]) }).map((a) => a.label);
+  check("with every answering account left out the refused one is still offered", both.length === 1 && both[0] === "refused", both.join(" -> "));
+  // through candidates, which is what a request goes through
+  const usableList = await p.candidates({ skip: new Set(["ready"]) });
+  check("candidates finds the resting account when the ready one is left out", usableList.length === 1 && usableList[0].label === "resting", usableList.map((a) => a.label).join(" -> "));
+  // a request that is asked again really lands on another account
+  const tried = [];
+  const out = await p.runWithFallback(async (a) => {
+    tried.push(a.label);
+    if (tried.length === 1) throw netErr("ECONNRESET");
+    return "ok:" + a.label;
+  }, { skip: new Set(["ready"]) });
+  check("a retry with an account left out is served by another account", out.result === "ok:resting" && tried.every((l) => l !== "ready"), tried.join(" -> "));
+}
+
 if (failures) {
   console.log(`${failures} check(s) failed`);
   process.exit(1);

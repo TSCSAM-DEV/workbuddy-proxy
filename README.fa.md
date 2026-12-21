@@ -6,29 +6,50 @@ WorkBuddy AI
 
 اگر این پروژه به کارتان آمد، ما را دنبال کنید تا از پشتیبانی ما بهره مند شوید و از به روزرسانی ها و اطلاع رسانی های تازه ترین نسخه ها باخبر بمانید.
 
-کانال تلگرام
+<div dir="rtl" align="center">
 
-```text
-https://t.me/tscsam
-```
+<table>
+<tr>
+<td align="center" width="50%">
 
-کانال یوتیوب
+<a href="https://t.me/tscsam" target="_blank" rel="noopener noreferrer">
 
-```text
-https://youtube.com/@tscsam
-```
+<img src="https://img.shields.io/badge/Telegram-2AABEE?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram" width="180">
+
+</a>
+
+<br>
+
+<span>کانال تلگرام</span>
+
+<br>
+
+<span>پشتیبانی و اطلاع رسانی فارسی</span>
+
+</td>
+<td align="center" width="50%">
+
+<a href="https://youtube.com/@tscsam" target="_blank" rel="noopener noreferrer">
+
+<img src="https://img.shields.io/badge/YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="YouTube" width="180">
+
+</a>
+
+<br>
+
+<span>کانال یوتیوب</span>
+
+<br>
+
+<span>آموزش و معرفی نسخه ها</span>
+
+</td>
+</tr>
+</table>
+
+</div>
 
 در این دو کانال، به روزرسانی های نسخه ها، راهنماهای نصب و رفع اشکال، و اطلاع رسانی درباره تغییرات سرویس منتشر می شود.
-
-این پروژه یک سرور محلی است که سرویس ابری مذکور را با دو رابط استاندارد در دسترس قرار می‌دهد.
-
-OpenAI Chat Completions
-
-Anthropic Messages
-
-روی لینوکس و ویندوز ۱۰ و ۱۱ کار می‌کند.
-
-هدف اصلی آن استفاده از پلن رایگان است، بدون نیاز به هیچ کلید اختصاصی، فقط با ورود از طریق مرورگر. برای کلاینت‌های جانبی مانند بخش کاستوم پرووایدر در برنامه‌های دیگر، یک کلید محلی توسط خود پروکسی ساخته و نگه‌داری می‌شود.
 
 ## نصب و به روزرسانی
 

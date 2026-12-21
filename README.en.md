@@ -12,23 +12,52 @@ whole thing is plain Node.js with the standard library.
 
 ## Support and updates
 
-If this project is useful to you, follow us to get support and hear about the
-latest releases and announcements.
+If this project is useful to you, follow us to get support and hear about the latest releases and announcements.
 
-Telegram channel
+<div align="center">
 
-```text
-https://t.me/tscsam
-```
+<table>
+<tr>
+<td align="center" width="50%">
 
-YouTube channel
+<a href="https://t.me/tscsam" target="_blank" rel="noopener noreferrer">
 
-```text
-https://youtube.com/@tscsam
-```
+<img src="https://img.shields.io/badge/Telegram-2AABEE?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram" width="180">
 
-On both channels we publish release updates, installation and troubleshooting
-guides, and announcements about changes to the service.
+</a>
+
+<br>
+
+<b>Telegram channel</b>
+
+<br>
+
+Suggestions, support and Persian announcements
+
+</td>
+<td align="center" width="50%">
+
+<a href="https://youtube.com/@tscsam" target="_blank" rel="noopener noreferrer">
+
+<img src="https://img.shields.io/badge/YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="YouTube" width="180">
+
+</a>
+
+<br>
+
+<b>YouTube channel</b>
+
+<br>
+
+Tutorials and release walkthroughs
+
+</td>
+</tr>
+</table>
+
+</div>
+
+On both channels we publish release updates, installation and troubleshooting guides, and announcements about changes to the service.
 
 ## Install and updates
 

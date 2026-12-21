@@ -2,54 +2,19 @@
 
 WorkBuddy AI
 
-## پشتیبانی و اطلاع رسانی
+<div align="center">
 
-اگر این پروژه به کارتان آمد، ما را دنبال کنید تا از پشتیبانی ما بهره مند شوید و از به روزرسانی ها و اطلاع رسانی های تازه ترین نسخه ها باخبر بمانید.
+[![Telegram](https://img.shields.io/badge/Telegram-@tscsam-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/tscsam)
+[![YouTube](https://img.shields.io/badge/YouTube-@TSCSAM-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@TSCSAM)
+[![Instagram](https://img.shields.io/badge/Instagram-@tscsam.dev-E4405F?style=for-the-badge&logo=instagram&logoColor=white)](https://www.instagram.com/tscsam.dev)
+[![Website](https://img.shields.io/badge/Website-digitkey.online-0EA5E9?style=for-the-badge&logo=googlechrome&logoColor=white)](https://digitkey.online)
 
-<div dir="rtl" align="center">
-
-<table>
-<tr>
-<td align="center" width="50%">
-
-<a href="https://t.me/tscsam" target="_blank" rel="noopener noreferrer">
-
-<img src="https://img.shields.io/badge/Telegram-2AABEE?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram" width="180">
-
-</a>
-
-<br>
-
-<span>کانال تلگرام</span>
-
-<br>
-
-<span>پشتیبانی و اطلاع رسانی فارسی</span>
-
-</td>
-<td align="center" width="50%">
-
-<a href="https://youtube.com/@tscsam" target="_blank" rel="noopener noreferrer">
-
-<img src="https://img.shields.io/badge/YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="YouTube" width="180">
-
-</a>
-
-<br>
-
-<span>کانال یوتیوب</span>
-
-<br>
-
-<span>آموزش و معرفی نسخه ها</span>
-
-</td>
-</tr>
-</table>
+**⭐ اگر این پروژه به کارتان آمد، با یک ستاره در گیت‌هاب و انتشار آن در حد توان‌تان از ما حمایت کنید.**
+**برای آموزش، پشتیبانی فارسی و اطلاع از نسخه‌های تازه، ما را در تلگرام و یوتیوب دنبال کنید.**
 
 </div>
 
-در این دو کانال، به روزرسانی های نسخه ها، راهنماهای نصب و رفع اشکال، و اطلاع رسانی درباره تغییرات سرویس منتشر می شود.
+---
 
 ## نصب و به روزرسانی
 

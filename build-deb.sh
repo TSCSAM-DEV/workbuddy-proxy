@@ -317,5 +317,18 @@ if [ "${1:-}" = "--test" ]; then
   fi
   rm -rf "$CCTMP"
 
+  # An image part reaches the upstream as an image part (OpenAI and Anthropic
+  # surfaces), instead of being flattened to a placeholder.
+  echo
+  echo "==> checking image pass-through"
+  IPTMP="$(mktemp -d)"
+  if HOME="$IPTMP" timeout 90 node "$HERE/test/image-pass.mjs" >"$IPTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$IPTMP/out.log"
+  else
+    sed 's/^/  /' "$IPTMP/out.log"
+    echo "  the image pass-through FAILED"; rm -rf "$IPTMP"; exit 1
+  fi
+  rm -rf "$IPTMP"
+
   echo "  all checks passed"
 fi

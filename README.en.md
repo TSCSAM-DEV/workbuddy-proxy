@@ -10,6 +10,37 @@ panel shows the credit balance read from WorkBuddy's own meter.
 No API key is needed from WorkBuddy, and no external package is required: the
 whole thing is plain Node.js with the standard library.
 
+## Support and updates
+
+If this project is useful to you, follow us to get support and hear about the
+latest releases and announcements.
+
+Telegram channel
+
+```text
+https://t.me/tscsam
+```
+
+YouTube channel
+
+```text
+https://youtube.com/@tscsam
+```
+
+On both channels we publish release updates, installation and troubleshooting
+guides, and announcements about changes to the service.
+
+## Install and updates
+
+The latest published version is always on the releases page.
+
+```text
+https://github.com/TSCSAM-DEV/workbuddy-proxy/releases
+```
+
+To update, download the new package from that page and run the installer again.
+It replaces the previous version while keeping your settings and accounts.
+
 ## What it does
 
 - **Browser sign-in.** The same flow WorkBuddy's own desktop app uses, with the
@@ -25,6 +56,10 @@ whole thing is plain Node.js with the standard library.
 - **Harness-agnostic.** The proxy decides from the endpoint and the request
   fields only. Array content, the developer role, consecutive same-role
   messages and unknown harness parameters are normalised instead of refused.
+- **Images reach the model.** Image parts in a message are kept and sent to
+  the upstream service, so the model can see and describe the picture. Only
+  HTTP(S) image URLs and inline base64 image data are forwarded; PDF, video
+  and audio are reduced to placeholder text.
 - **Function calling passes straight through.** A client declares its own tools
   and the proxy forwards them unchanged, so whatever harness is on top keeps its
   own toolset. Tool calls come back whole or streamed, several per turn, and a
@@ -46,7 +81,7 @@ whole thing is plain Node.js with the standard library.
 Debian and Ubuntu, one command:
 
 ```bash
-sudo apt install ./workbuddy-proxy_1.0.14_all.deb
+sudo apt install ./workbuddy-proxy_1.0.15_all.deb
 ```
 
 Any distribution, with the self-contained installer:
@@ -62,7 +97,7 @@ started, and the panel address is printed.
 
 ### Windows 10 and 11
 
-Unpack `workbuddy-proxy_1.0.14_windows.zip` and run:
+Unpack `workbuddy-proxy_1.0.15_windows.zip` and run:
 
 ```text
 install.cmd
@@ -177,8 +212,9 @@ and per model, so:
 1. an account with room is tried before one whose allowance for that model is
    spent, and the spent one is pushed back rather than removed;
 2. when a model is out on every account, its twin from the plan is tried, and
-   the answer carries `X-WorkBuddy-Model` naming the model that actually served
-   it;
+   the answer names the model that actually served it: in streamed frames and,
+   for a whole response, in the `workbuddy` field
+   (`{"requested": "...", "served": "...", "account": "..."}`);
 3. if the allowance returns within a few seconds, the request waits rather than
    failing.
 
@@ -256,6 +292,9 @@ src/pool.js         account selection and fallback
 src/quota.js        per-account, per-model capacity ledger
 src/credits.js      credit balance from WorkBuddy's meter
 src/proxy.js        request rewriting, models, streaming
+src/sse.js          stateful SSE converter
+src/anthropic.js    Anthropic Messages adapter
+src/compact.js      chunked compaction of large conversations
 src/ui.js           the panel pages
 install.sh          universal Linux installer
 build-installer.sh  builds the single-file installer

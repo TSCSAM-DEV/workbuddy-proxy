@@ -1,3 +1,26 @@
+workbuddy-proxy (1.0.15) stable; urgency=medium
+
+  * Images now reach the model. A message whose content array carries an
+    image part keeps the OpenAI parts shape instead of being flattened to a
+    string, so an image_url part reaches the upstream unchanged. A message
+    that carries text alone still goes as a string, exactly as before.
+    Upstream is OpenAI-compatible and reads image_url parts; a live probe
+    with a test image came back described correctly.
+  * An image part may come as {type:"image_url", image_url:{url}}, as a
+    bare data URL, or as an Anthropic-style {type:"image", source:{...}}
+    block; all are normalised to image_url {url}. Only http(s) URLs and
+    base64 data URLs are forwarded; an image part without a usable source is
+    dropped, not turned into a placeholder.
+  * A split user turn (text message, image message, text message) is merged
+    into one message with the parts in order, as before.
+  * The Anthropic /v1/messages surface converts image blocks (in a user
+    message or in a tool_result) into image_url parts too.
+  * test/harness-core.mjs and the new test/image-pass.mjs cover the image
+    contract; build-deb.sh --test runs thirteen suites.
+  * Version 1.0.15.
+
+ -- tscsam <tscsam@users.noreply.github.com> Mon, 21 Dec 2026 00:00:00 +0000
+
 workbuddy-proxy (1.0.14) stable; urgency=medium
 
   * /compact works again. A real 3.4 MB compaction, sent as one request,

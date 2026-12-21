@@ -176,6 +176,63 @@ export function textOf(content) {
     .join("");
 }
 
+// imageOf returns one browser-viewable image URL from a content part, or ""
+// when the part is not an image or carries no usable source. WorkBuddy's chat
+// API is OpenAI-compatible and takes the part as {type:"image_url",
+// image_url:{url}}; a harness that sends the source as a bare data URL or as
+// an Anthropic-style {type:"image", source:{...}} block is normalised to it.
+export function imageOf(part) {
+  if (!part || typeof part !== "object") return "";
+  let url = "";
+  if (part.type === "image_url") {
+    url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url || "";
+  } else if (part.type === "image" || part.type === "input_image") {
+    url = part.image_url?.url ?? part.image_url ?? part.url ?? "";
+    const src = part.source;
+    if (!url && src && typeof src === "object" && src.type === "base64" && src.media_type && src.data) {
+      url = `data:${src.media_type};base64,${src.data}`;
+    }
+  }
+  if (typeof url !== "string") return "";
+  url = url.trim();
+  if (!url) return "";
+  // only what the upstream fetches or decodes itself: an http(s) URL or an
+  // inline data URL. Anything else (file paths, javascript:, blank) would be
+  // refused by the upstream parser or is not an image.
+  if (/^https?:\/\//i.test(url) || /^data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=\s]+$/i.test(url)) return url;
+  return "";
+}
+
+// contentOf turns a message's content into the form WorkBuddy accepts: a
+// plain string when there is nothing but text, or the OpenAI-style parts array
+// when an image part is present, so the model actually receives the image.
+// Non-image parts are still flattened to text (see textOf).
+export function contentOf(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const p of content) {
+    if (typeof p === "string") {
+      if (p) parts.push({ type: "text", text: p });
+      continue;
+    }
+    if (!p || typeof p !== "object") continue;
+    if (p.type === "text") {
+      if (p.text) parts.push({ type: "text", text: String(p.text) });
+      continue;
+    }
+    const url = imageOf(p);
+    if (url) {
+      parts.push({ type: "image_url", image_url: { url } });
+      continue;
+    }
+    if (p.type === "image" || p.type === "image_url" || p.type === "input_image") continue; // an image without a usable source is dropped, not turned into text
+    parts.push({ type: "text", text: `<${p.type}>` });
+  }
+  if (!parts.some((p) => p.type === "image_url")) return parts.map((p) => p.text).join("");
+  return parts;
+}
+
 function conversationParts(body) {
   const given =
     body?.conversation_id ||
@@ -295,10 +352,13 @@ export function normalizeBody(body) {
     const mapped = b.messages.map((m) => {
       let msg = m;
       if (msg?.role === "developer") msg = { ...msg, role: "system" };
-      // Every role's content is flattened to a string: WorkBuddy's parser
-      // expects text, and a harness may send the array form on any role.
+      // Content is flattened to a string for every role, because WorkBuddy's
+      // parser expects text and a harness may send the array form on any role.
+      // A message carrying an image keeps the OpenAI parts shape instead: the
+      // upstream is OpenAI-compatible and reads image_url parts, so the model
+      // can see them; flattening would replace the image with "<image_url>".
       if (msg && msg.content !== undefined && typeof msg.content !== "string") {
-        msg = { ...msg, content: textOf(msg.content) };
+        msg = { ...msg, content: contentOf(msg.content) };
       }
       // a tool result must carry the id of the call it answers
       if (msg?.role === "tool" && !msg.tool_call_id && msg.name) {
@@ -327,7 +387,23 @@ export function normalizeBody(body) {
       }
       merged.push(msg);
     }
-    b.messages = merged;
+    // A message that kept its parts is one image turn between text turns of
+    // the same role (a harness splits a user turn around an attachment). The
+    // parts are concatenated in order into one array, so the merge rule above
+    // still holds for the messages around an image.
+    const joined = [];
+    for (const msg of merged) {
+      const prev = joined[joined.length - 1];
+      const bothArrays = Array.isArray(prev?.content) && Array.isArray(msg?.content);
+      const oneArray = Array.isArray(prev?.content) !== Array.isArray(msg?.content);
+      if (prev && (bothArrays || oneArray) && prev.role === msg.role && msg.role !== "tool" && !msg.tool_calls && !prev.tool_calls) {
+        const toParts = (c) => (Array.isArray(c) ? c : c ? [{ type: "text", text: String(c) }] : []);
+        joined[joined.length - 1] = { ...prev, content: [...toParts(prev.content), ...toParts(msg.content)] };
+        continue;
+      }
+      joined.push(msg);
+    }
+    b.messages = joined;
 
     // WorkBuddy refuses a conversation whose first message is not a system
     // prompt (code 11128), so lead with one when the client did not.

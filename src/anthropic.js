@@ -23,9 +23,25 @@ function textOfContent(content) {
     .join("");
 }
 
+// imageBlockOf returns the OpenAI image part for an Anthropic image block
+// ({type:"image", source:{type:"base64", media_type, data}} or
+// {type:"url", url}), or null when the block carries no usable image.
+function imageBlockOf(block) {
+  const src = block?.source;
+  if (!src || typeof src !== "object") return null;
+  if (src.type === "base64" && src.media_type && src.data) {
+    return { type: "image_url", image_url: { url: `data:${src.media_type};base64,${src.data}` } };
+  }
+  if (src.type === "url" && typeof src.url === "string" && /^https?:\/\//i.test(src.url)) {
+    return { type: "image_url", image_url: { url: src.url } };
+  }
+  return null;
+}
+
 // toOpenAIRequest converts an Anthropic Messages request into the OpenAI chat
 // body the core understands. Blocks that have no OpenAI equivalent (thinking
-// history, images) are reduced without failing the request.
+// history) are reduced without failing the request; image blocks become
+// OpenAI image parts so the model receives the picture itself.
 export function toOpenAIRequest(body) {
   const b = body && typeof body === "object" ? body : {};
   const out = { model: b.model };
@@ -72,25 +88,55 @@ export function toOpenAIRequest(body) {
     }
 
     // user role: tool_result blocks become tool messages, text becomes a user
-    // message. The order the blocks appear in is preserved.
+    // message. The order the blocks appear in is preserved. Image blocks are
+    // kept as parts of a user message so the model sees the picture; other
+    // blocks (document, search_result, …) carry no text we can forward.
     let text = "";
+    let parts = null;
     const flushText = () => {
-      if (text) {
+      if (parts) {
+        if (text) parts.push({ type: "text", text });
+        messages.push({ role: "user", content: parts });
+        parts = null;
+        text = "";
+      } else if (text) {
         messages.push({ role: "user", content: text });
         text = "";
       }
+    };
+    const pushParts = (extra) => {
+      if (!parts) parts = [];
+      if (text) {
+        parts.push({ type: "text", text });
+        text = "";
+      }
+      parts.push(extra);
     };
     for (const block of blocks) {
       if (!block || typeof block !== "object") continue;
       if (block.type === "tool_result") {
         flushText();
-        messages.push({
-          role: "tool",
-          tool_call_id: String(block.tool_use_id || ""),
-          content: textOfContent(block.content),
-        });
+        const resultParts = Array.isArray(block.content) ? block.content : null;
+        const images = resultParts ? resultParts.map((p) => (p?.type === "image" ? imageBlockOf(p) : null)).filter(Boolean) : [];
+        if (images.length) {
+          const textPart = textOfContent(block.content);
+          messages.push({
+            role: "tool",
+            tool_call_id: String(block.tool_use_id || ""),
+            content: [{ type: "text", text: textPart || "" }, ...images],
+          });
+        } else {
+          messages.push({
+            role: "tool",
+            tool_call_id: String(block.tool_use_id || ""),
+            content: textOfContent(block.content),
+          });
+        }
       } else if (block.type === "text" && typeof block.text === "string") {
         text += block.text;
+      } else if (block.type === "image") {
+        const img = imageBlockOf(block);
+        if (img) pushParts(img);
       }
     }
     flushText();

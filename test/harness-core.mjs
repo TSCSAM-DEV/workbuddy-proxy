@@ -71,6 +71,48 @@ function check(name, ok, detail) {
   check("conversation_id metadata still reaches identity", b.metadata?.conversation_id === "c1");
 }
 
+// 1b. Images pass through: the upstream is OpenAI-compatible and reads
+// image_url parts, so a message carrying one keeps the parts shape; a message
+// of text alone still becomes a string (checked above).
+{
+  const b64 = Buffer.from("fake-png-bytes").toString("base64");
+  const dataUrl = `data:image/png;base64,${b64}`;
+  const userWithImage = normalizeBody({
+    model: "hy4flash-free",
+    messages: [{ role: "user", content: [{ type: "text", text: "what is this?" }, { type: "image_url", image_url: { url: dataUrl } }] }],
+  });
+  const parts = userWithImage.messages[1].content;
+  check("an image message keeps the parts shape", Array.isArray(parts) && parts.length === 2 && parts[1].type === "image_url" && parts[1].image_url.url === dataUrl);
+  check("the system prompt still leads an image request", userWithImage.messages[0].role === "system" && userWithImage.messages[0].content === "You are a helpful assistant.");
+
+  const bare = normalizeBody({ model: "hy4flash-free", messages: [{ role: "user", content: [{ type: "image_url", image_url: dataUrl }] }] });
+  check("a bare data URL image is normalised to the object form", bare.messages[1].content[0].type === "image_url" && bare.messages[1].content[0].image_url.url === dataUrl);
+
+  const anthropicShape = normalizeBody({ model: "hy4flash-free", messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: b64 } }] }] });
+  check("an Anthropic-style image block becomes an image_url part", anthropicShape.messages[1].content[0].image_url?.url === dataUrl);
+
+  const split = normalizeBody({
+    model: "hy4flash-free",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "before" }, { type: "image_url", image_url: { url: dataUrl } }] },
+      { role: "user", content: "after" },
+    ],
+  });
+  check("a text message after an image message joins it in order", Array.isArray(split.messages[1].content) && split.messages[1].content[2]?.text === "after" && split.messages[1].content[1]?.type === "image_url");
+
+  const notAnImage = normalizeBody({ model: "hy4flash-free", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "file:///etc/passwd" } }] }] });
+  check("a non-http, non-data image source is not forwarded", typeof notAnImage.messages[1].content === "string");
+
+  const remote = normalizeBody({ model: "hy4flash-free", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/a.png" } }] }] });
+  check("an https image URL is forwarded", remote.messages[1].content[0]?.image_url?.url === "https://example.com/a.png");
+
+  const toolImage = normalizeBody({ model: "hy4flash-free", messages: [{ role: "tool", tool_call_id: "call_1", content: [{ type: "text", text: "read" }, { type: "image_url", image_url: { url: dataUrl } }] }] });
+  check("a tool result carrying an image keeps the parts shape", Array.isArray(toolImage.messages[1].content) && toolImage.messages[1].content[1]?.type === "image_url");
+
+  const mixed = normalizeBody({ model: "hy4flash-free", messages: [{ role: "user", content: [{ type: "text", text: "x" }, { type: "audio", data: "AA" }, { type: "image_url", image_url: { url: dataUrl } }] }] });
+  check("a non-image part in an image message is still flattened to text", mixed.messages[1].content[1]?.type === "text" && mixed.messages[1].content[1].text === "<audio>");
+}
+
 // ---------------------------------------------------------------------------
 // 2. Reasoning format
 // ---------------------------------------------------------------------------
@@ -124,6 +166,27 @@ function check(name, ok, detail) {
   check("tool_choice auto maps to auto", req.tool_choice === "auto");
   check("stream flag is carried", req.stream === true);
   check("max_tokens is carried", req.max_tokens === 512);
+}
+
+// 3b. An Anthropic image block becomes an OpenAI image part, in place.
+{
+  const b64 = Buffer.from("fake-png-bytes").toString("base64");
+  const req = toOpenAIRequest({
+    model: "hy4flash-free",
+    max_tokens: 128,
+    messages: [
+      { role: "user", content: [{ type: "text", text: "describe" }, { type: "image", source: { type: "base64", media_type: "image/png", data: b64 } }, { type: "text", text: "please" }] },
+      { role: "assistant", content: [{ type: "text", text: "A blue square." }] },
+      { role: "user", content: [{ type: "text", text: "plain" }] },
+    ],
+  });
+  const parts = req.messages[0].content;
+  check("an image block becomes an image_url part in order", Array.isArray(parts) && parts[0].text === "describe" && parts[1].type === "image_url" && parts[1].image_url.url === `data:image/png;base64,${b64}` && parts[2].text === "please");
+  check("a text-only user message is still a string", req.messages[2].content === "plain" && typeof req.messages[2].content === "string");
+  const urlImage = toOpenAIRequest({ model: "hy4flash-free", max_tokens: 16, messages: [{ role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }] }] });
+  check("a url image block is forwarded as an https image part", urlImage.messages[0].content[0]?.image_url?.url === "https://example.com/a.png");
+  const noSource = toOpenAIRequest({ model: "hy4flash-free", max_tokens: 16, messages: [{ role: "user", content: [{ type: "text", text: "x" }, { type: "image", source: { type: "base64", data: "" } }] }] });
+  check("an image block without a source is dropped, not turned into text", noSource.messages[0].content === "x");
 }
 
 // ---------------------------------------------------------------------------

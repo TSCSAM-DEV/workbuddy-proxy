@@ -11,7 +11,7 @@ import { creditInfo, poolCredits } from "./credits.js";
 import { storeFile } from "./store.js";
 
 // shown on the About page and in the startup banner
-export const APP_VERSION = "1.0.16";
+export const APP_VERSION = "1.0.17";
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -618,10 +618,15 @@ export function renderAccounts({ base }) {
       const total = c ? c.total : Number(a.credit?.total) || 0;
       const pct = total > 0 ? Math.round((remain / total) * 100) : 0;
       const barCls = pct > 40 ? "" : pct > 15 ? " warn" : " bad";
+      // the snapshot's age: a balance is the meter's answer at that moment, and
+      // a stale one was what made "84.86 / 93.60" stand in for a real zero
+      const ageMs = c?.age ?? 0;
+      const ageText = ageMs < 90 * 1000 ? "just now" : ageMs < 3600 * 1000 ? `${Math.round(ageMs / 60000)} min ago` : `${Math.round(ageMs / 3600000)} h ago`;
       const creditCell = c || a.credit
         ? `<span class="mono">${remain.toFixed(2)}</span> <span style="color:var(--dim)">/ ${total.toFixed(2)}</span>
            <div class="bar${barCls}" style="max-width:130px"><i style="width:${pct}%"></i></div>
-           <div class="sub2">${esc(a.credit?.plan || c?.plan || "")}</div>`
+           <div class="sub2">${esc(a.credit?.plan || c?.plan || "")}${c?.stale ? " · stale" : ""}</div>
+           <div class="sub2" title="Last read from WorkBuddy's credit meter">read ${ageText}</div>`
         : '<span style="color:var(--dim)">—</span>';
       const outCell = a.out.length
         ? a.out

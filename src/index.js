@@ -640,8 +640,21 @@ const server = createServer(async (req, res) => {
 
   try {
     // ---- pages ----
+    // The credit meter is the site's own number. The dashboard's snapshots are
+    // only refreshed by /capacity.json and the --capacity command, so an account
+    // whose balance changed hours ago kept showing the old "84.86 / 93.60" on
+    // the Accounts page. Every page that shows credits reads the meter first,
+    // with the same 60 s TTL as the rest, so a visit is never a full re-read per
+    // click but a stale snapshot (anything older than a minute) is brought up
+    // to date before the page is rendered.
+    const freshCredits = async () => {
+      const list = accounts();
+      await refreshAllCredits(list).catch(() => {});
+      saveStore(getStore());
+    };
     if (method === "GET" && (path === "/" || path === "/index.html")) {
       const models = await listModels().catch(() => []);
+      await freshCredits();
       return sendHtml(res, 200, renderHome({ base: BASE, models }));
     }
     if (method === "GET" && path === "/models") {
@@ -649,6 +662,7 @@ const server = createServer(async (req, res) => {
       return sendHtml(res, 200, renderModels({ models, base: BASE }));
     }
     if (method === "GET" && path === "/accounts") {
+      await freshCredits();
       return sendHtml(res, 200, renderAccounts({ base: BASE }));
     }
     if (method === "GET" && path === "/capacity") {
@@ -754,6 +768,7 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, chargeMode: chargeMode() });
     }
     if (method === "GET" && path === "/accounts.json") {
+      await freshCredits();
       return sendJson(res, 200, { accounts: summary(), primaryId: getStore().primaryId, order: orderPreview() });
     }
     if (method === "GET" && path === "/capacity.json") {

@@ -30,10 +30,17 @@ export function adoptCredits(a, data) {
         used: num(g?.CycleUsedCapacity),
       }))
     : [];
-  const total = num(data.TotalCredits);
+  // TotalCredits is the site's own "Available credits" line and is the sum of
+  // the pools' remain capacities. When the answer leaves TotalCredits out, the
+  // per-group remain is summed instead. The total is the pools' full capacity,
+  // so "0 / 350" reads as nothing left of 350, which is what the site's own
+  // page says ("Available credits 0", "Used 100 / 100", "Used 250 / 250").
+  const available = num(data.TotalCredits);
+  const groupRemain = groups.reduce((n, g) => n + g.remain, 0);
+  const groupTotal = groups.reduce((n, g) => n + g.total, 0);
   a.credit = {
-    total: Math.round(total * 1000) / 1000,
-    remain: Math.round(groups.reduce((n, g) => n + g.remain, 0) * 1000) / 1000,
+    total: Math.round((groupTotal > 0 ? groupTotal : available) * 1000) / 1000,
+    remain: Math.round((data.TotalCredits !== undefined ? available : groupRemain) * 1000) / 1000,
     at: Date.now(),
     plan: String(data.SubscriptionPackageName ?? ""),
     paid: data.IsPaidUser === true,

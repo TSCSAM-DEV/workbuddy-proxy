@@ -344,5 +344,19 @@ if [ "${1:-}" = "--test" ]; then
   fi
   rm -rf "$ARTMP"
 
+  # A balance is the meter's answer at the moment it was read: the Accounts
+  # page, Overview and accounts.json refresh it before rendering, so a stale
+  # "84.86 / 93.60" no longer stands in for a real zero.
+  echo
+  echo "==> checking credit freshness"
+  CFTMP="$(mktemp -d)"
+  if HOME="$CFTMP" timeout 90 node "$HERE/test/credit-fresh.mjs" >"$CFTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$CFTMP/out.log"
+  else
+    sed 's/^/  /' "$CFTMP/out.log"
+    echo "  the credit freshness contract FAILED"; rm -rf "$CFTMP"; exit 1
+  fi
+  rm -rf "$CFTMP"
+
   echo "  all checks passed"
 fi

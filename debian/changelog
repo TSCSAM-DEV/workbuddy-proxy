@@ -1,3 +1,23 @@
+workbuddy-proxy (1.0.17) stable; urgency=medium
+
+  * Credit balances were read only on /capacity.json and the --capacity
+    command, so the Accounts page and Overview kept showing an old snapshot
+    (an account that spent its credits hours ago still showed "84.86 / 93.60"
+    while WorkBuddy's own page said 0). Every page that shows credits now
+    reads the meter before rendering, with the existing 60 s TTL, so a visit
+    reflects the live balance while a repeated visit inside a minute does
+    not re-read.
+  * The credit total is the pools' full capacity (Plan Base + Reward + Top-up)
+    and the remaining figure is WorkBuddy's own TotalCredits, so "0 / 350"
+    reads the same as the site's "Available credits 0". Answers without
+    TotalCredits still fall back to the sum of the pools.
+  * Each account row shows when its balance was last read ("read just now",
+    "read 3 min ago") and marks a failed read as stale.
+  * test/credit-fresh.mjs added; build-deb.sh --test runs fifteen suites.
+  * Version 1.0.17.
+
+ -- tscsam <tscsam@users.noreply.github.com> Fri, 25 Dec 2026 00:00:00 +0000
+
 workbuddy-proxy (1.0.16) stable; urgency=medium
 
   * Account management fixed end to end. WorkBuddy's restriction error

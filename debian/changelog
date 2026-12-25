@@ -1,3 +1,30 @@
+workbuddy-proxy (1.0.16) stable; urgency=medium
+
+  * Account management fixed end to end. WorkBuddy's restriction error
+    (HTTP 403, code 11140, "Your account has been restricted due to unusual
+    activity") was treated as a dead token, so the dashboard showed
+    "needs sign-in" and "request illegal" and the account was marked
+    needsLogin. Signing in again handed out a valid token that was refused
+    the same way, so the flag came straight back — the restriction is on the
+    service side, not on the token.
+  * A restricted account now has its own time-limited mark (30 minutes), sits
+    in the last selection tier, is re-checked automatically, and is reported
+    as "restricted by service" with the real reason and the re-check time.
+    An actual 401 still marks needsLogin as before.
+  * Signing an account in again now clears stale needsLogin, restricted,
+    cooldown, failure count and lastError, so a freshly added account is no
+    longer shown as broken before its first request.
+  * The service's displayMsg is kept in error messages, so the dashboard and
+    clients show the human-readable reason instead of "request illegal".
+  * Existing stores saved by 1.0.15 with a needsLogin mark and a 11140 error
+    are migrated on load, so an already-restricted account shows the real
+    reason immediately after the upgrade without another failed request.
+  * test/account-restricted.mjs added; build-deb.sh --test runs fourteen
+    suites.
+  * Version 1.0.16.
+
+ -- tscsam <tscsam@users.noreply.github.com> Fri, 25 Dec 2026 00:00:00 +0000
+
 workbuddy-proxy (1.0.15) stable; urgency=medium
 
   * Images now reach the model. A message whose content array carries an

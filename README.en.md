@@ -110,7 +110,7 @@ It replaces the previous version while keeping your settings and accounts.
 Debian and Ubuntu, one command:
 
 ```bash
-sudo apt install ./workbuddy-proxy_1.0.15_all.deb
+sudo apt install ./workbuddy-proxy_1.0.16_all.deb
 ```
 
 Any distribution, with the self-contained installer:
@@ -126,7 +126,7 @@ started, and the panel address is printed.
 
 ### Windows 10 and 11
 
-Unpack `workbuddy-proxy_1.0.15_windows.zip` and run:
+Unpack `workbuddy-proxy_1.0.16_windows.zip` and run:
 
 ```text
 install.cmd

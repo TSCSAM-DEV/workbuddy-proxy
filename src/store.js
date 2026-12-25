@@ -53,6 +53,13 @@ function normalize(s) {
 }
 
 function fix(a) {
+  // Migration for accounts stored by 1.0.15 and earlier: a 403/11140 service
+  // restriction used to be saved as needsLogin with the raw "request illegal"
+  // error. On load, turn that old mark into the new time-limited restriction
+  // so the dashboard immediately shows the real reason and re-check time,
+  // without waiting for another request to fail.
+  const err = String(a.lastError || "");
+  const wasRestricted = a.needsLogin === true && /11140|request illegal/i.test(err) && !(a.restrictedUntil > 0);
   return {
     id: a.id || accountId(a.uid),
     label: a.label || a.account || a.uid || "account",
@@ -67,7 +74,8 @@ function fix(a) {
     domain: a.domain || "",
     savedAt: a.savedAt || Date.now(),
     disabled: a.disabled === true,
-    needsLogin: a.needsLogin === true,
+    needsLogin: wasRestricted ? false : a.needsLogin === true,
+    restrictedUntil: wasRestricted ? Date.now() + 30 * 60 * 1000 : a.restrictedUntil || 0,
     cooldownUntil: a.cooldownUntil || 0,
     lastError: a.lastError || "",
     lastErrorAt: a.lastErrorAt || 0,

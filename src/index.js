@@ -726,7 +726,7 @@ const server = createServer(async (req, res) => {
     }
     if (method === "POST" && path === "/accounts/reset-cooldown") {
       const b = await readJsonBody(req);
-      const patch = { cooldownUntil: 0, needsLogin: false, lastError: "" };
+      const patch = { cooldownUntil: 0, needsLogin: false, restrictedUntil: 0, lastError: "" };
       // Reset also clears the capacity ledger when asked to, so a stale mark
       // can be dropped without editing the store by hand.
       if (b.clearQuota === true) Object.assign(patch, { quota: {}, creditUntil: 0 });
@@ -823,7 +823,15 @@ if (argv.includes("--key")) {
 if (argv.includes("--accounts")) {
   for (const a of summary()) {
     const mark = a.primary ? "*" : " ";
-    const state = a.disabled ? "disabled" : a.needsLogin ? "needs login" : a.cooling ? `cooling ${a.cooldownSeconds}s` : "ready";
+    const state = a.disabled
+      ? "disabled"
+      : a.needsLogin
+        ? "needs login"
+        : a.restricted
+          ? `restricted (re-check at ${new Date(a.restrictedUntil).toISOString().slice(11, 16)} UTC)`
+          : a.cooling
+            ? `cooling ${a.cooldownSeconds}s`
+            : "ready";
     const out = a.out.length ? `  out: ${a.out.map((x) => x.model).join(", ")}` : "";
     console.log(`${mark} ${a.id}  ${a.label}  [${state}]${out}`);
   }

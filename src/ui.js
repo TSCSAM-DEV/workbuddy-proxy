@@ -11,7 +11,7 @@ import { creditInfo, poolCredits } from "./credits.js";
 import { storeFile } from "./store.js";
 
 // shown on the About page and in the startup banner
-export const APP_VERSION = "1.0.15";
+export const APP_VERSION = "1.0.16";
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -97,6 +97,9 @@ export function parseWorkBuddyError(raw) {
     short = "Model not in plan";
   } else if (code === 11102 || code === 11103 || /model (?:not found|does not exist)/.test(low)) {
     short = "Model unavailable";
+  } else if (code === 11140 || /request illegal|restricted due to unusual activity/.test(low)) {
+    // the service has restricted the account; signing in again cannot help
+    short = "Restricted by service";
   } else if (/sign in again|token (?:expired|invalid)|unauthorized/.test(low)) {
     short = "Sign-in needed";
   } else if (/did not answer in time|timeout|timed out/.test(low)) {
@@ -591,6 +594,7 @@ async function testConn(btn){
 function statusPillOf(a) {
   if (a.disabled) return '<span class="pill dim">disabled</span>';
   if (a.needsLogin) return '<span class="pill bad">needs sign-in</span>';
+  if (a.restricted) return '<span class="pill warn">restricted by service</span>';
   if (a.cooling) return `<span class="pill warn">rate-limited ${a.cooldownSeconds}s</span>`;
   if (a.credit && Number(a.credit.remain) <= 0) return '<span class="pill warn">credits empty</span>';
   if (a.out.length) return '<span class="pill warn">limited</span>';
@@ -635,7 +639,7 @@ export function renderAccounts({ base }) {
         <div style="font-weight:600">${esc(a.label)}</div>
         <div class="sub2"><span class="mono copy" title="Click to copy id" onclick="cp('${esc(a.uid || a.id)}')">${esc(shortId)}</span></div>
       </td>
-      <td>${statusPillOf(a)}${err ? `<div class="err" title="${esc(err.full)}">${esc(err.short)}</div>` : ""}</td>
+      <td>${statusPillOf(a)}${a.restricted ? `<div class="sub2">re-checked ${fmtIn(a.restrictedUntil)}</div>` : ""}${err ? `<div class="err" title="${esc(err.full)}">${esc(err.short)}</div>` : ""}</td>
       <td>${creditCell}</td>
       <td>${outCell}</td>
       <td class="mono">${fmtLeft(a.expires)}<div class="sub2">${a.expires ? fmtWhen(a.expires) : ""}</div></td>
@@ -643,7 +647,7 @@ export function renderAccounts({ base }) {
       <td>
         <div class="acts">
           ${a.primary ? "" : `<button class="sm ghost" onclick="act('/accounts/primary',{id:'${esc(a.id)}'})">Make primary</button>`}
-          ${a.cooling || a.needsLogin || a.out.length || err ? `<button class="sm ghost" onclick="act('/accounts/reset-cooldown',{id:'${esc(a.id)}',clearQuota:true})">Reset</button>` : ""}
+          ${a.cooling || a.needsLogin || a.restricted || a.out.length || err ? `<button class="sm ghost" onclick="act('/accounts/reset-cooldown',{id:'${esc(a.id)}',clearQuota:true})">Reset</button>` : ""}
           <button class="sm ghost" onclick="act('/accounts/toggle',{id:'${esc(a.id)}',disabled:${!a.disabled}})">${a.disabled ? "Enable" : "Disable"}</button>
           <button class="sm danger" onclick="if(confirm('Remove this account?'))act('/accounts/remove',{id:'${esc(a.id)}'})">Remove</button>
         </div>
@@ -698,6 +702,7 @@ ${
       <div class="k">Step 2</div><div>the remaining accounts, oldest first</div>
       <div class="k">Skip first</div><div>an account whose allowance for the requested model is spent goes behind the others, not out of the pool</div>
       <div class="k">On failure</div><div>a spent model is recorded for that model only; a dead token or a dead server rests the whole account</div>
+      <div class="k">Restricted</div><div>the service itself blocked the account ("unusual activity"). Signing in again does not lift it — the account is re-checked automatically every 30 minutes, or press Reset to try at once</div>
       <div class="k">Never</div><div>round-robin, load balancing, or random choice</div>
       <div class="k">Per model</div><div>every answer reports its own remaining share; a spent model is skipped until its reset time</div>
       <div class="k">Stand-in model</div><div>when a model is out everywhere, its free or paid twin is used, since it draws on a separate allowance</div>

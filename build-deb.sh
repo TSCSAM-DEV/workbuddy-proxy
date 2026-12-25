@@ -330,5 +330,19 @@ if [ "${1:-}" = "--test" ]; then
   fi
   rm -rf "$IPTMP"
 
+  # Account management and the service restriction (403/11140) are not auth
+  # failures: re-signing in cannot lift a restriction, and stale faults are
+  # cleared when an account signs in again.
+  echo
+  echo "==> checking account restriction handling"
+  ARTMP="$(mktemp -d)"
+  if HOME="$ARTMP" timeout 90 node "$HERE/test/account-restricted.mjs" >"$ARTMP/out.log" 2>&1; then
+    sed 's/^/  /' "$ARTMP/out.log"
+  else
+    sed 's/^/  /' "$ARTMP/out.log"
+    echo "  the account restriction contract FAILED"; rm -rf "$ARTMP"; exit 1
+  fi
+  rm -rf "$ARTMP"
+
   echo "  all checks passed"
 fi

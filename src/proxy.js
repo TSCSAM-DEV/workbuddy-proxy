@@ -722,7 +722,11 @@ function parseError(text, res) {
   try {
     const env = JSON.parse(text);
     code = Number.parseInt(env.code, 10) || 0;
-    msg = env.msg || env.message || env.error?.message || msg;
+    // displayMsg is the sentence the service writes for a person ("Your
+    // account has been restricted due to unusual activity"); prefer it over
+    // the terse internal msg ("request illegal")
+    const friendly = env.displayMsg?.en || env.displayMsg?.[Object.keys(env.displayMsg ?? {})[0]];
+    msg = friendly || env.msg || env.message || env.error?.message || msg;
     resetAt = Number(env.resetAt) || 0;
   } catch {}
   const err = new WBError(

@@ -23,10 +23,20 @@ export const CREDIT_CODES = new Set([6005, 14018]);
 export const BLOCK_CODES = new Set([11158]);
 // The model does not exist or is not served at all.
 export const GONE_CODES = new Set([11102, 11103]);
+// The service has restricted the whole account ("Your account has been
+// restricted due to unusual activity"). This is not a dead token: signing in
+// again hands out a fresh token that is refused the same way. The account
+// stays out of the pool until the service lifts the restriction, and the
+// dashboard says so instead of asking for a sign-in that cannot help.
+export const RESTRICTED_CODES = new Set([11140]);
 
 const DEFAULT_OUT_MS = 5 * 60 * 1000; // no reset stamp given
 const BLOCK_MS = 12 * HOUR; // a paywall does not move on its own
 const CREDIT_OUT_MS = HOUR; // a balance that is empty rarely refills within the hour
+// How long a restricted account is left alone before it is tried again. The
+// restriction is lifted on the service's side and nothing here is told when,
+// so the account is re-checked from time to time rather than written off.
+export const RESTRICTED_RECHECK_MS = 30 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // free/paid twins
@@ -185,6 +195,7 @@ export const isQuotaError = (e) => !!e && QUOTA_CODES.has(Number(e.code));
 export const isCreditError = (e) => !!e && CREDIT_CODES.has(Number(e.code));
 export const isBlockedError = (e) => !!e && BLOCK_CODES.has(Number(e.code));
 export const isGoneError = (e) => !!e && GONE_CODES.has(Number(e.code));
+export const isRestrictedError = (e) => !!e && RESTRICTED_CODES.has(Number(e.code));
 
 // resetOf reads the reset stamp WorkBuddy sends back, in milliseconds.
 export function resetOf(e) {
@@ -292,6 +303,19 @@ export function noteBlocked(a, model, e) {
   a.lastError = String(e?.message ?? "").slice(0, 300);
   a.lastErrorAt = now;
   return st;
+}
+
+// noteRestricted records that the service has restricted the whole account
+// (HTTP 403, code 11140). The mark is account-wide and time-limited: the
+// account is tried again after RESTRICTED_RECHECK_MS, because the restriction
+// is lifted on the service's side and nothing here is told when. Unlike a dead
+// token this is NOT needsLogin — signing in again does not lift it.
+export function noteRestricted(a, e) {
+  const now = Date.now();
+  a.restrictedUntil = now + RESTRICTED_RECHECK_MS;
+  a.lastError = String(e?.message ?? "").slice(0, 300);
+  a.lastErrorAt = now;
+  return a.restrictedUntil;
 }
 
 // noteCreditError records an account whose credit balance is empty. It affects

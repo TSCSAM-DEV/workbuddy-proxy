@@ -16,9 +16,12 @@ import {
   isCreditError,
   isBlockedError,
   isGoneError,
+  isRestrictedError,
   noteQuotaError,
   noteCreditError,
   noteBlocked,
+  noteRestricted,
+  RESTRICTED_RECHECK_MS,
   isOut,
   stateOf,
   outModels,
@@ -31,6 +34,15 @@ import {
 const COOLDOWN_AUTH_MS = 10 * 60 * 1000; // a refused token
 const COOLDOWN_TRANSIENT_MS = 60 * 1000; // a network or 5xx failure
 const COOLDOWN_BUSY_MS = 20 * 1000; // a plain 429 with no model code
+
+// isRestricted answers whether an error is the service's account restriction
+// (HTTP 403 with code 11140, "Your account has been restricted due to unusual
+// activity"). It looks like an auth failure but is not one: the token is valid
+// and renewing it, or signing in again, hands out a token that is refused the
+// same way. Classifying it as needsLogin told the user to sign in again —
+// which they did, several times, and the account came back restricted every
+// time. The distinction decides the dashboard's advice and the cooldown.
+export const isRestricted = (e) => e?.status === 403 && isRestrictedError(e);
 
 // Requests are metered per model, and the meter also counts how fast they
 // arrive. Keeping a few in flight per account, and spacing them slightly,
@@ -111,6 +123,18 @@ export function addAccount(acc) {
   const same = s.accounts.find((a) => a.uid && a.uid === acc.uid && a.enterpriseId === acc.enterpriseId);
   if (same) {
     Object.assign(same, acc, { id: same.id, disabled: same.disabled, quota: same.quota, credits: same.credits });
+    // fresh tokens mean a fresh start: clear every old fault. A needsLogin or
+    // restricted mark left over from the previous token used to survive the
+    // sign-in, so a re-added account looked broken at once ("needs sign-in"
+    // right after signing in) even though the new tokens had not been tried.
+    Object.assign(same, {
+      needsLogin: false,
+      restrictedUntil: 0,
+      cooldownUntil: 0,
+      failures: 0,
+      lastError: "",
+      lastErrorAt: 0,
+    });
     if (!s.primaryId) s.primaryId = same.id;
     saveStore(s);
     return same;
@@ -189,13 +213,17 @@ export function orderedAccounts({ includeCooling = false, model = "", mode, skip
   // account that is merely resting. It used to be only put on a cooldown, so
   // every ten minutes it was tried again, refused again, and put back — and
   // until then each request that landed on it waited for a refusal first.
+  // A restricted account (403 code 11140) sits in the same last tier while its
+  // restriction holds, but the mark is time-limited and clears itself.
+  const restricted = (a) => (a.restrictedUntil || 0) > now;
   const refused = (a) => a.needsLogin === true;
   const tiers = [
-    all.filter((a) => !refused(a) && !resting(a) && !spent(a) && !cannotPay(a)),
-    all.filter((a) => !refused(a) && !resting(a) && (spent(a) || cannotPay(a))),
-    all.filter((a) => !refused(a) && resting(a) && !spent(a) && !cannotPay(a)),
-    all.filter((a) => !refused(a) && resting(a) && (spent(a) || cannotPay(a))),
-    all.filter(refused),
+    all.filter((a) => !refused(a) && !restricted(a) && !resting(a) && !spent(a) && !cannotPay(a)),
+    all.filter((a) => !refused(a) && !restricted(a) && !resting(a) && (spent(a) || cannotPay(a))),
+    all.filter((a) => !refused(a) && !restricted(a) && resting(a) && !spent(a) && !cannotPay(a)),
+    all.filter((a) => !refused(a) && !restricted(a) && resting(a) && (spent(a) || cannotPay(a))),
+    all.filter((a) => restricted(a) && !refused(a)),
+    all.filter((a) => refused(a) || restricted(a)),
   ];
   for (const t of tiers) if (t.length) return t;
   return all;
@@ -587,7 +615,18 @@ export async function runWithFallback(fn, { onAttempt, model = "", signal, mode,
           e?.status >= 500 ||
           /quota|credit|limit|exceed|exhaust/i.test(e?.message || "");
 
-        const authGone = e?.status === 401 || e?.status === 403;
+        // The service has restricted the whole account (403 code 11140). This
+        // is not a dead token: needsLogin would be wrong, and a Reset would
+        // not help either. The account is left alone for a while and then
+        // re-checked — the restriction is lifted on the service's side.
+        if (isRestricted(e)) {
+          noteRestricted(a, e);
+          cool(a, RESTRICTED_RECHECK_MS, e?.message);
+          persist();
+          continue next;
+        }
+
+        const authGone = e?.status === 401 || (e?.status === 403 && !isRestrictedError(e) && !isBlockedError(e));
         if (authGone) a.needsLogin = true;
         const ms = authGone ? COOLDOWN_AUTH_MS : e?.status === 429 ? COOLDOWN_BUSY_MS : COOLDOWN_TRANSIENT_MS;
         cool(a, ms, e?.message);
@@ -619,6 +658,8 @@ export function summary() {
     primary: a.id === s.primaryId,
     disabled: a.disabled,
     needsLogin: a.needsLogin,
+    restricted: (a.restrictedUntil || 0) > now,
+    restrictedUntil: a.restrictedUntil || 0,
     cooling: a.cooldownUntil > now,
     cooldownSeconds: a.cooldownUntil > now ? Math.ceil((a.cooldownUntil - now) / 1000) : 0,
     expires: a.expires,
